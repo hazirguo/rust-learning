@@ -6933,6 +6933,248 @@
       "summary": "axum 做入口、hyper 做出口，白名单先行校验，超时 2 秒回 504，403/502/504 各有分工。",
       "title": "项目 3 实操：HTTP 反向代理（上）——白名单、转发与超时",
       "weekNumber": 5
+    },
+    {
+      "dayNumber": 35,
+      "weekNumber": 5,
+      "title": "第五周复盘：async 自测与项目 3 验收",
+      "lessonDate": "2026-11-29",
+      "goal": "把本周五课串成一张调用链图，验收项目 3，写清下周计划。",
+      "summary": "Future 只是值、取消就是丢弃 future；四种取消分清真假，项目 3 五项逐项核对。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "本周调用链与心智模型",
+              "minutes": "15 分钟",
+              "detail": "读「核心讲解」第 1-2 节：五课怎么串成一条线、Future / .await / runtime 各是什么"
+            },
+            {
+              "label": "取消语义总复习",
+              "minutes": "10 分钟",
+              "detail": "读第 3 节：四种取消的对照表，重点是“取消 = 丢弃 future”"
+            },
+            {
+              "label": "项目 3 验收与下周计划",
+              "minutes": "10 分钟",
+              "detail": "读第 4 节：逐项核对昨天的代理，记下两处已知局限"
+            },
+            {
+              "label": "代码验证与自测",
+              "minutes": "25 分钟",
+              "detail": "敲一遍可运行示例（cargo run / clippy / fmt 三项全过），做跟练与自测题，更新卡点清单"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 本周一张图：从 Future 到反向代理的调用链"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本周五课不是五个孤立的知识点，是一条线。按“谁调用谁”排出来："
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "第 29 天：async fn → Future，一个“还没跑的任务”值",
+            "第 30 天：tokio::spawn → 把 Future 交给 runtime 跑成 Task，JoinHandle / JoinSet 收结果",
+            "第 31 天：timeout / select! / abort → 取消：丢弃 future 就是取消",
+            "第 32 天：TcpListener + tokio::io → 异步 I/O：等连接、等数据时让出线程",
+            "第 33 天：axum → 入口：路由 + 提取器 + State + tracing 日志",
+            "第 34 天：hyper 客户端 → 出口：白名单（策略）→ 转发 → 超时 → 搬回响应"
+          ]
+        },
+        {
+          "kind": "paragraph",
+          "text": "读这张图要抓住两个方向：往下是“抽象变具体”——Future 是抽象的“待办事项”，spawn 把它变成 runtime 里跑的任务，TcpListener / axum / hyper 是它在真实网络里的三种落点；往右是“一课接一课的依赖”——没有第 29 天“Future 只是个值”，就理解不了第 31 天“丢弃 future 就是取消”；没有第 30 天的 JoinHandle，就理解不了第 34 天“timeout 取消的只是等待，不是上游”。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. async 的心智模型：三句话讲透"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第一句：Future 是一个值，不是一段正在跑的代码。调用 async fn 不执行函数体，只造出一个 Future。C++ 里 std::async 一调就跑，Rust 里 async fn 一调只是“造了个值”，要 await 或 spawn 才会动。示例代码里 work(\"A\", 100) 调了三次，只造了三个 Future；真正让它们跑起来的是 set.spawn(...)。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第二句：.await 是“让出点”，不是“阻塞点”。在 sleep(...).await 处，当前任务挂起，线程回去跑别的任务；定时器一到，任务被重新排队、继续执行。相当于在 epoll 循环里把“等定时器”登记到事件循环，而不是占着线程睡。第 32 天的 accept().await 也是同一回事：没连接就让出，不是占着线程等连接。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第三句：runtime 是调度器，不是线程池本身。#[tokio::main] 起一个 multi-thread runtime：它有一组工作线程、一个任务队列、一个定时器和一个 I/O 驱动（mio/epoll 的封装）。spawn 是把任务放进队列，block_on 是“在当前线程上把一个 Future 跑完”。"
+        },
+        {
+          "kind": "heading",
+          "text": "async 与多线程的四处区别"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "等待的代价：挂起的任务只占一个 Future（几十到几百字节），阻塞的线程占一个 OS 线程（栈 2MB 起）",
+            "切换的代价：用户态调度，纳秒到几百纳秒级；内核调度，微秒级",
+            "并行的能力：async 单线程内只是并发，多核并行要靠 multi-thread runtime；多线程真并行",
+            "适用场景：大量 I/O 等待（成千上万连接）用 async；CPU 密集计算用多线程"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "一句话总结：async 解决的是“等得多”的问题，不是“算得快”的问题。第 34 天的代理同时撑几千个上游连接靠 async；第 20 天的文件哈希器算 SHA256 靠多线程。"
+        },
+        {
+          "kind": "heading",
+          "text": "3. 取消语义总复习：四种取消，一条规则"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本周出现过四种“让一件事停下来”的写法，表面不同，规则只有一条：取消 = 丢弃 future。future 被 drop 的那一刻，它里面的 .await 链就不再被轮询，任务就停了（已经执行完的部分不会回滚，正在持有的资源按 Drop 释放）。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "timeout(dur, fut)：超时后丢弃 fut，只取消“等待”——第 34 天 2 秒等不到上游响应头就回 504",
+            "select!：落选的分支被丢弃——示例第 3 段快慢赛跑，慢的分支直接被 drop",
+            "handle.abort()：丢弃 spawn 出去的任务——示例第 4 段显式取消正在睡的任务",
+            "drop(handle)（不 await）：任务继续在后台跑，不取消——丢 JoinHandle 只丢“收结果的权利”"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "最容易错的点：丢 JoinHandle 不取消任务。spawn 出去的任务归 runtime 管，JoinHandle 只是你手里的一张“取票凭证”；把票扔了，任务还在后台跑。想取消就 abort()，想等结果就 await。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "还有一处细节：timeout 取消的是等待者，不是被等的事。第 34 天上游 /slow 睡 3 秒、代理 2 秒超时回 504 之后，上游服务器里的 handler 还在睡满 3 秒——它有自己的任务、自己的 runtime 调度，代理这边丢弃的只是“我等它响应头的那个 future”。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 项目 3 验收：逐项核对昨天的代理"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "三段结构：入口（axum 路由 /proxy/{host}/{*rest}）、策略（白名单 HashSet）、出口（hyper legacy Client）三段都在，Client 共享、clone 是浅拷贝",
+            "白名单先行：handler 第一行就是查白名单，403 的那次请求在日志里只有“白名单拒绝”一行，没有任何建连痕迹",
+            "转发完整：方法、请求头（跳过四个逐跳/重填头）、请求体原样搬过去；状态码、响应头、响应体原样搬回来；POST 的 JSON 体能原样回显",
+            "超时与状态码：/slow 在 2 秒整回 504（elapsed_ms=2001），上游连不上回 502（client error (Connect)），白名单外回 403，上游回 500 时代理原样回 500",
+            "日志：每条代理请求一行结构化日志，带 host、path、status、elapsed_ms 四个字段；拒绝与超时也各有一行"
+          ]
+        },
+        {
+          "kind": "paragraph",
+          "text": "已知局限（第 6 周要补的两件事）：一是白名单写死在代码里，第 6 周抽成 TOML/JSON 配置文件，改白名单不用重新编译；二是响应体先收满再回，大响应体占内存、首字节延迟高，第 6 周改成流式透传，同时把超时重新设计成覆盖整个读体过程。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 常见误解与编译报错读法"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "“async 就是多线程的另一种写法”——错。async 是“等的时候让出”，多线程是“多核同时算”，解决的问题不同",
+            "“调用 async fn 就会执行”——错。调用只造 Future，await 或 spawn 才会跑；只调不 spawn，Future 造出来就被丢弃",
+            "“drop(handle) 就是取消任务”——错。丢 JoinHandle 只丢收结果的权利，任务继续跑；取消要用 abort()",
+            "“timeout 超时后，被等的任务也被杀掉了”——错。取消的只是等待者，上游 handler 还在自己的任务里跑完",
+            "“select! 会等两个分支都完成”——错。先到的分支胜出，落选的直接被 drop；想等全部完成用 join! 或 JoinSet",
+            "“Future 必须 Send 才能 spawn”——对了一半：tokio::spawn 要求 Future 是 Send；spawn_local 不要求，但任务固定在当前线程",
+            "报错：future cannot be sent between threads safely——某个被 .await 跨越的变量不是 Send（常见元凶 Rc、RefCell、裸指针），换成 Arc/Mutex 或包进 spawn_blocking",
+            "报错：there is no reactor running——在 #[tokio::main] 之外调了 sleep / TcpListener::bind，async I/O 必须在 runtime 里跑"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "可运行代码示例"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面这份代码已在本机实际验证通过：cargo run（tokio 1.54.1）、cargo clippy --all-targets -- -D warnings、cargo fmt --check 三项全过。照抄就能跑，需要联网下载依赖（首次编译约 20 秒）。"
+        },
+        {
+          "kind": "code",
+          "caption": "新建工程",
+          "lang": "bash",
+          "code": "cargo new rust-day35 --bin\ncd rust-day35"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Cargo.toml 换成下面这份："
+        },
+        {
+          "kind": "code",
+          "caption": "Cargo.toml",
+          "lang": "toml",
+          "code": "[package]\nname = \"rust-day35\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntokio = { version = \"1\", features = [\"full\"] }"
+        },
+        {
+          "kind": "paragraph",
+          "text": "把 src/main.rs 换成下面这份完整代码："
+        },
+        {
+          "kind": "code",
+          "caption": "src/main.rs：本周四种 async 机制一次看清",
+          "lang": "rust",
+          "code": "//! 第 35 天 · 第五周复盘：async 自测与项目 3 验收。\n//!\n//! 本周五课（第 29–34 天）串成一个程序，一次看清四个核心机制：\n//! 1. `tokio::spawn` + `JoinSet`：三个任务并发跑，总耗时 ≈ 最慢的\n//!    300ms，而不是 100 + 200 + 300ms——并发不是并行，\n//!    是“等的时候让出线程去干别的”；\n//! 2. `tokio::time::timeout`：慢任务 800ms、超时 300ms——\n//!    超时后 future 被 drop，等待被取消，但任务本身\n//!    （这里是 sleep）只是不再被轮询；\n//! 3. `tokio::select!`：快慢赛跑，先到的分支胜出，\n//!    落选的分支被 drop——这就是第 31 天“取消 = 丢弃 future”\n//!    在语法层面的样子；\n//! 4. `JoinHandle::abort`：显式取消一个正在跑的任务，\n//!    `await` 之后得到 `JoinError`，`is_cancelled()` 为真。\n//!\n//! 运行：`cargo run`（tokio 1.x）。\n\nuse std::time::{Duration, Instant};\n\nuse tokio::{\n    task::JoinSet,\n    time::{sleep, timeout},\n};\n\n/// 一个“工作”：睡 ms 毫秒后返回一句话。\n/// 注意它只是一个 async fn——调用它不执行任何事，\n/// 只是造出一个 Future；要 spawn 或 await 才会跑。\nasync fn work(name: &'static str, ms: u64) -> String {\n    sleep(Duration::from_millis(ms)).await;\n    format!(\"{name} 完成（{ms}ms）\")\n}\n\n#[tokio::main]\nasync fn main() {\n    // --- 1. spawn + JoinSet：三个任务并发 ---\n    let started = Instant::now();\n    let mut set = JoinSet::new();\n    set.spawn(work(\"A\", 100));\n    set.spawn(work(\"B\", 200));\n    set.spawn(work(\"C\", 300));\n    let mut done = Vec::new();\n    while let Some(res) = set.join_next().await {\n        done.push(res.unwrap());\n    }\n    done.sort();\n    println!(\"JoinSet 全部完成，用时 {:?}：{done:?}\", started.elapsed());\n\n    // --- 2. timeout：800ms 的任务，300ms 就放弃等 ---\n    match timeout(Duration::from_millis(300), work(\"慢任务\", 800)).await {\n        Ok(v) => println!(\"timeout 内完成：{v}\"),\n        Err(_) => println!(\"timeout：300ms 没等到，放弃等待\"),\n    }\n\n    // --- 3. select!：快慢赛跑，先到者胜出 ---\n    tokio::select! {\n        v = work(\"快\", 100) => println!(\"select! 先到：{v}\"),\n        v = work(\"慢\", 500) => println!(\"select! 先到：{v}\"),\n    }\n\n    // --- 4. abort：显式取消一个正在睡的任务 ---\n    let handle = tokio::spawn(work(\"将被取消\", 5000));\n    sleep(Duration::from_millis(100)).await;\n    handle.abort();\n    match handle.await {\n        Err(e) if e.is_cancelled() => println!(\"任务已被取消（JoinError::is_cancelled）\"),\n        other => println!(\"意外结果：{other:?}\"),\n    }\n}"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo run；再跑 cargo clippy --all-targets -- -D warnings 与 cargo fmt --check。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本机实测 cargo run 输出："
+        },
+        {
+          "kind": "code",
+          "caption": "预期输出",
+          "lang": "text",
+          "code": "JoinSet 全部完成，用时 301.587784ms：[\"A 完成（100ms）\", \"B 完成（200ms）\", \"C 完成（300ms）\"]\ntimeout：300ms 没等到，放弃等待\nselect! 先到：快 完成（100ms）\n任务已被取消（JoinError::is_cancelled）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "关键看四组关系：第一行总耗时约 301ms——等于最慢的 300ms，不是三者之和 600ms，三个任务确实并发跑了；第二行 timeout 在 300ms 准时放弃，没等 800ms 的慢任务；第三行 select! 只打印了“快”，慢的分支被静默丢弃；第四行 abort 后 is_cancelled() 为真——取消有明确的、可判断的结果，不是“凭感觉”。"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "画本周调用链图：照着第 1 节的图，在纸上或白板上自己重画一遍，每个节点旁边写一句“它解决了什么问题”；画完对照第 29–34 天的标题，确认没有漏掉任何一课。",
+            "改数字、看总耗时：把示例第 1 段三个任务的毫秒数改成 100 / 200 / 900，再跑一次——总耗时应该变成约 900ms；再把 set.spawn 改成顺序 await，总耗时变成三者之和——亲手量出“并发”与“顺序”的差。",
+            "写下周计划：给项目 3 写一份不超过 10 行的下周待办（配置文件白名单、流式透传、超时覆盖读体、tracing 再补一个字段），存在项目 3 的 README 或注释里；第 6 周周一直接照着开工。",
+            "卡点清单更新：把本周新卡点记进清单——至少包括“drop(handle) 不取消任务”、“timeout 只取消等待者”、“Future 只是值，spawn/await 才跑”这三条，并标注每条对应的天数。"
+          ],
+          "verification": "示例 cargo run 四组关系正确、clippy 零警告、fmt 通过；跟练 2 两种跑法（并发 vs 顺序）的总耗时都实测过且能说出差值原因；项目 3 逐项核对过（第 4 节五项），已知局限与下周计划已写下来；卡点清单已更新。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "按调用链顺序说出本周五课：Future 是什么、spawn 做了什么、timeout 与 select! 的共同规则是什么、TcpListener 的 accept 为什么不会占着线程、axum 与 hyper 在代理里各负责哪一段？",
+          "a": "Future 是“还没跑的待办事项”值；spawn 把它交给 runtime 跑成任务；timeout 与 select! 的共同规则是“取消 = 丢弃 future”；accept().await 是让出点，没连接时线程回去跑别的任务；axum 是入口（路由、解析、State），hyper 客户端是出口（建连接、发请求、读响应）。"
+        },
+        {
+          "q": "async 与多线程的四处区别是什么？一个要同时撑 5000 个空闲连接的网关，和一个要算 5000 张图片哈希的批处理，分别该用哪种？为什么？",
+          "a": "等待代价（Future 几十字节 vs 线程栈 2MB 起）、切换代价（用户态纳秒级 vs 内核调度微秒级）、并行能力（async 单线程只是并发，多核并行靠 multi-thread runtime；多线程真并行）、适用场景（I/O 等待多用 async、CPU 计算多用线程）。5000 空闲连接用 async（等得多），5000 张图哈希用多线程或 rayon（算得多）。"
+        },
+        {
+          "q": "timeout、select!、abort、drop(handle) 四种写法里，哪些真的取消了任务、哪些没有？timeout 超时后，上游服务器里的 handler 还在跑吗？",
+          "a": "timeout 取消等待、select! 丢弃落选分支、abort 真取消任务；drop(handle) 不取消，任务继续在后台跑。timeout 超时后上游 handler 还在跑——取消的只是代理侧的等待。"
+        },
+        {
+          "q": "调用一个 async fn 会发生什么？为什么示例里 work(\"A\", 100) 调了三次、还要 set.spawn 三次？如果只调不 spawn，会发生什么？",
+          "a": "调用 async fn 只造出一个 Future，函数体一行都不执行；spawn/await 才会驱动它跑。只调不 spawn，三个 Future 造出来就被丢弃，什么都不会发生（编译器还会报 unused 警告）。"
+        },
+        {
+          "q": "项目 3 里白名单为什么必须在建连接之前校验？响应体“先收满再回”有什么代价，第 6 周打算怎么改？Client 为什么要放进 State 共享？",
+          "a": "顺序反过来非法目标的连接已经建过，白名单只剩事后记账，攻击者能用代理连内网（SSRF）。先收满再回占内存、首字节延迟高；第 6 周改流式透传（StreamBody），超时覆盖整个读体过程。Client 带连接池，放进 State 共享，clone 是浅拷贝；每次新建等于丢掉连接池。"
+        }
+      ],
+      "checklist": [
+        "能不查书画出本周调用链（Future → spawn → 取消 → I/O → axum → hyper 代理），每个节点能说出它解决的问题",
+        "能不查书说清 async 与多线程的四处区别，并能为“5000 空闲连接”与“5000 张图哈希”选对方案",
+        "能分清 timeout / select! / abort / drop(handle) 四种取消，知道哪种真取消、哪种只取消等待",
+        "项目 3 已逐项核对（白名单先行、转发完整、超时与状态码、日志四字段），已知局限与下周计划已写下来",
+        "卡点清单已更新（drop(handle) 不取消、timeout 只取消等待者、Future 只是值三条已入账）"
+      ]
     }
   ]
 }
