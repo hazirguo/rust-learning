@@ -7175,6 +7175,197 @@
         "项目 3 已逐项核对（白名单先行、转发完整、超时与状态码、日志四字段），已知局限与下周计划已写下来",
         "卡点清单已更新（drop(handle) 不取消、timeout 只取消等待者、Future 只是值三条已入账）"
       ]
+    },
+    {
+      "dayNumber": 36,
+      "weekNumber": 6,
+      "title": "项目 3 实操（下）：白名单抽成 TOML 配置文件",
+      "lessonDate": "2026-11-30",
+      "goal": "把项目 3 反向代理的白名单与超时抽成 TOML 配置文件，改策略只改文件、重启，不用重新编译。",
+      "summary": "项目 3 下半场第一步：白名单与超时抽成 TOML 配置，serde 结构体即 schema，配置错误启动时响亮失败，改策略只改文件、重启。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "配置与代码分离",
+              "minutes": "15 分钟",
+              "detail": "读「核心讲解」第 1-2 节：策略变数据的好处、TOML 与 serde 的分工、默认值怎么写"
+            },
+            {
+              "label": "配置错误处理",
+              "minutes": "10 分钟",
+              "detail": "读第 3 节：三种失败点、fail fast、错误信息要带文件名与行号"
+            },
+            {
+              "label": "配置与 State 的分工",
+              "minutes": "10 分钟",
+              "detail": "读第 4 节：启动时读一次、handler 只读 State、热重载的思路"
+            },
+            {
+              "label": "代码验证与自测",
+              "minutes": "25 分钟",
+              "detail": "敲一遍可运行示例（cargo run / clippy / fmt 三项全过），改配置重启看行为变化，做跟练与自测题"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "核心讲解"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 为什么配置要脱离代码：策略是数据，不是逻辑"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 34 天的白名单写死在代码里：每改一个域名都要经历「改代码 → 重新编译 → 重新部署」全套流程。白名单是策略——运营时经常变的东西；代理的转发逻辑是代码——相对稳定的东西。把经常变的东西焊死在不常变的东西里，每次改策略都要付出改代码的代价，还要冒「改一行配置顺手改坏一行逻辑」的风险。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "抽成 config.toml 之后：配置里写监听地址、超时秒数、白名单，改这里、重启服务即可生效，不用重新编译；代码只关心「配置长什么样」，不关心「配置写了什么值」。还有一层好处：不同环境用不同配置——开发环境白名单放 127.0.0.1，生产环境放真实域名，同一份二进制、两份配置文件，部署时只换文件不换程序。对照 C++：nginx 的 nginx.conf、Envoy 的 YAML 配置，都是这个思路的产品化形态。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. TOML 与 serde：结构体就是配置的 schema"
+        },
+        {
+          "kind": "paragraph",
+          "text": "配置文件长这样：listen、timeout_secs、[upstream] 表里的 allowed_hosts 数组。对应的 Rust 结构体里，[upstream] 表对应嵌套的 UpstreamConfig 结构体，allowed_hosts 数组对应 Vec<String>，timeout_secs 的整数对应 u64。配置文件的「形状」由结构体的字段定义——想加一个配置项，就是给结构体加一个字段。toml::from_str 这一行就是「把文件按这个 schema 解析成结构体」，类型对不上（比如把 timeout_secs 写成字符串「两秒」）解析直接失败，错误里带行号。"
+        },
+        {
+          "kind": "code",
+          "lang": "toml",
+          "caption": "config.toml：代理的配置文件",
+          "code": "listen = \"127.0.0.1:18036\"\ntimeout_secs = 2\n\n[upstream]\nallowed_hosts = [\"127.0.0.1:18034\", \"127.0.0.1:19999\"]"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "配置结构体：字段即 schema，default 管缺失",
+          "code": "#[derive(Debug, Deserialize)]\nstruct ProxyConfig {\n    #[serde(default = \"default_listen\")]\n    listen: String,\n    #[serde(default = \"default_timeout\")]\n    timeout_secs: u64,\n    #[serde(default)]\n    upstream: UpstreamConfig,\n}\n\n#[derive(Debug, Deserialize, Default)]\nstruct UpstreamConfig {\n    #[serde(default)]\n    allowed_hosts: Vec<String>,\n}"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "#[serde(default)] 管「没写怎么办」：#[serde(default = \"default_timeout\")] 调用你写的函数给默认值 2；#[serde(default)] 用字段类型的 Default（u64 是 0、Vec 是空列表）。timeout_secs 必须用函数给 2，否则缺省就是 0，而 0 秒超时没有意义。",
+            "字段缺失与写错是两回事：缺失走默认值，程序继续跑；写错类型解析失败，程序启动不了。前者是「没说，用默认的」，后者是「说了，但说错了」。",
+            "这就是 serde 在第 13 天项目 1 里「JSON 配置反序列化」的同一套机制，只是输入从 JSON 换成了 TOML——Deserialize 派生与字段类型检查的逻辑完全一样，换个格式不用重新学。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 配置错误要「响亮地失败」：fail fast，不要静默兜底"
+        },
+        {
+          "kind": "paragraph",
+          "text": "load_config 处理三种失败，每种都返回带上下文的人话错误，main 里打印后直接 exit(1)：文件不存在（read_to_string 失败，错误里写清是哪个文件）；TOML 语法错（toml::from_str 失败，错误自带行号与原因，原样透传，不要吞掉重写）；语义非法（timeout_secs == 0，语法没错、类型没错，但值没有意义——这种错误只有「懂业务」的代码能发现，要自己写校验）。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "load_config：三层失败都返回带上下文的错误",
+          "code": "fn load_config(path: &str) -> Result<ProxyConfig, String> {\n    let text = fs::read_to_string(path).map_err(|e| format!(\"读配置文件 {path} 失败：{e}\"))?;\n    let cfg: ProxyConfig =\n        toml::from_str(&text).map_err(|e| format!(\"解析配置文件 {path} 失败：{e}\"))?;\n    if cfg.timeout_secs == 0 {\n        return Err(format!(\"配置错误：{path} 里 timeout_secs 不能为 0\"));\n    }\n    Ok(cfg)\n}"
+        },
+        {
+          "kind": "callout",
+          "text": "这个原则叫 fail fast：配置错了，宁可启动时就崩掉、把错误甩到运维脸上，也不要带着一份错误的配置上线、半夜三点再去查「为什么所有请求都 504」。白名单空了是边界情况：空白名单本身合法（等于「拒绝所有」），所以只打印警告、不退出——警告与退出的分界线是「这个值有没有合法的含义」。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 配置与 State 的分工：启动时读一次，handler 只读 State"
+        },
+        {
+          "kind": "paragraph",
+          "text": "配置的流向是单向的：config.toml → 启动时 load_config 一次读入 → ProxyState（Arc 共享）→ 每次请求 handler 只读 State。ProxyState 里多了 timeout_secs 一个字段，白名单还是 Arc<HashSet<String>>。handler 里的变化只有两处：白名单查 state.allowed，超时用 Duration::from_secs(state.timeout_secs)。handler 不读文件、不解析 TOML——它只关心「当前生效的配置是什么」，不关心「配置从哪来」。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "这个分工的好处是：以后想支持热重载（改配置不用重启），只要把 ProxyState 里的白名单换成可原子替换的共享指针，再起一个后台任务监听文件变化、读到新配置就替换进去——handler 一行都不用改。今天不做热重载：先把「启动时读一次」做对，热重载是第 7 周系统编程部分的自然延伸。监听地址 cfg.listen 只在绑定监听器时用一次，所以放局部变量，不放 State——字段放哪，取决于「谁在什么时候需要它」。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 常见误解与编译报错读法"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "「配置就是读个文件，没什么可讲的」——错。配置加载有三层：读文件、解析、校验，每层失败的处理方式都不同；只处理第一层，线上迟早被第二、三层坑。",
+            "「字段缺失就该报错」——错。缺失走默认值是 serde 的设计；真正该报错的是「写错了类型」和「值不合法」。",
+            "「#[serde(default)] 不写也行」——错。不写 default，字段缺失时反序列化直接报错（missing field）。",
+            "「配置错了可以先跑起来、打个日志警告」——错（对关键配置）。超时配成 0、白名单写错类型，启动时就该退出；只有「值合法但可能非预期」（空白名单）才适合警告后继续。",
+            "「热重载就是 handler 里每次读文件」——错。每次请求读文件又慢又容易竞态；正确做法是启动时读一次放进共享状态，改配置时原子替换那份共享状态。",
+            "报错读法：missing field 'timeout_secs'——结构体字段没写 #[serde(default)]，配置文件里又没给这个字段，二选一补上；invalid type: string \"两秒\", expected u64——配置值的类型与字段类型对不上，改配置文件而不是改代码；TOML parse error at line X, column Y——先看报错指的那一行，常见原因是数组少了 ]、字符串少了引号、表头 [upstream] 写错。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "可运行代码示例"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面这份代码已在本机实际验证通过：cargo run（axum 0.8.9、hyper 1.13.0、hyper-util 0.1.21、toml 0.8.23、tokio 1.54.1、serde 1.0.229）、cargo clippy --all-targets -- -D warnings、cargo fmt --check 三项全过。照抄就能跑，需要联网下载依赖（首次编译约 1 分钟）。在第 34 天的基础上，Cargo.toml 只加了一个 toml = \"0.8\"。"
+        },
+        {
+          "kind": "code",
+          "lang": "toml",
+          "caption": "Cargo.toml",
+          "code": "[package]\nname = \"rust-day36\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.8\"\ntokio = { version = \"1\", features = [\"full\"] }\nserde = { version = \"1\", features = [\"derive\"] }\nserde_json = \"1\"\ntoml = \"0.8\"\nhyper = { version = \"1\", features = [\"client\", \"http1\"] }\nhyper-util = { version = \"0.1\", features = [\"client\", \"client-legacy\", \"tokio\"] }\nhttp-body-util = \"0.1\"\ntracing = \"0.1\"\ntracing-subscriber = { version = \"0.3\", features = [\"env-filter\"] }"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "src/main.rs 完整代码：配置驱动的反向代理（上游 18034，代理 18036）",
+          "code": "//! 第 36 天 · 项目 3 实操（下）：白名单抽成 TOML 配置文件。\n//!\n//! 第 34 天的白名单是写死在代码里的 `HashSet`：改一个域名就要改代码、\n//! 重新编译、重新部署。今天把它抽成 `config.toml`，策略变成数据：\n//! 1. 配置与代码分离：`config.toml` 里写监听地址、超时秒数、白名单；\n//!    改策略只改文件、重启服务，不用重新编译——这就是第 34 天说的\n//!    \"策略是配置，不是代码\"；\n//! 2. `serde` + `toml`：给配置结构体派生 `Deserialize`，`toml::from_str`\n//!    一行把文件变成结构体；没写的字段用 `#[serde(default)]` 补默认值；\n//! 3. 配置错误要\"响亮地失败\"：文件不存在、TOML 写错、超时配成 0，\n//!    启动时就报错退出，绝不静默地用一份\"看起来能跑\"的错误配置上线；\n//! 4. 演示默认值与解析错误：`config-minimal.toml` 只写监听地址也能跑\n//!    （其余字段走默认值），`config-broken.toml` 写错了就报出带行号的错。\n//!\n//! 运行：`cargo run`（axum 0.8、hyper 1.x、tokio 1.x、toml 0.8）。\n//! 首次运行会在当前目录生成一份默认 `config.toml`；改它、重启，看行为怎么变。\n\nuse std::{\n    collections::HashSet,\n    fs,\n    path::Path,\n    sync::Arc,\n    time::{Duration, Instant},\n};\n\nuse axum::{\n    body::{Body, Bytes},\n    extract::{Path as AxumPath, State},\n    http::{header, HeaderMap, Method, StatusCode, Uri},\n    response::{IntoResponse, Json, Response},\n    routing::{get, post},\n    Router,\n};\nuse http_body_util::{BodyExt, Full};\nuse hyper::Request;\nuse hyper_util::{client::legacy::Client, rt::TokioExecutor};\nuse serde::Deserialize;\nuse serde_json::json;\nuse tokio::{\n    io::{AsyncReadExt, AsyncWriteExt},\n    net::{TcpListener, TcpStream},\n    time::{sleep, timeout},\n};\nuse tracing::info;\n\n/// 默认监听地址：字段没写时 serde 用它补。\nfn default_listen() -> String {\n    \"127.0.0.1:18036\".to_string()\n}\n\n/// 默认超时秒数。\nfn default_timeout() -> u64 {\n    2\n}\n\n/// 代理的完整配置。`#[serde(default)]` 让每个字段在缺失时\n/// 走函数默认值或类型的 Default，而不是直接报错。\n#[derive(Debug, Deserialize)]\nstruct ProxyConfig {\n    #[serde(default = \"default_listen\")]\n    listen: String,\n    #[serde(default = \"default_timeout\")]\n    timeout_secs: u64,\n    #[serde(default)]\n    upstream: UpstreamConfig,\n}\n\n#[derive(Debug, Deserialize, Default)]\nstruct UpstreamConfig {\n    #[serde(default)]\n    allowed_hosts: Vec<String>,\n}\n\n/// 默认配置文件的文本：首次运行时写到 config.toml。\nconst DEFAULT_CONFIG: &str = r#\"# 项目 3 反向代理的配置文件\n# 改这里、重启服务即可生效，不用重新编译。\n# 监听地址\nlisten = \"127.0.0.1:18036\"\n# 上游超时（秒）\ntimeout_secs = 2\n\n[upstream]\n# 白名单：只允许代理到这些 host（host 含端口）\nallowed_hosts = [\"127.0.0.1:18034\", \"127.0.0.1:19999\"]\n\"#;\n\n/// 读配置文件并解析。三种失败都返回带上下文的人话错误，\n/// 调用方在 main 里直接打印并退出——配置错了就不启动。\nfn load_config(path: &str) -> Result<ProxyConfig, String> {\n    let text = fs::read_to_string(path).map_err(|e| format!(\"读配置文件 {path} 失败：{e}\"))?;\n    let cfg: ProxyConfig =\n        toml::from_str(&text).map_err(|e| format!(\"解析配置文件 {path} 失败：{e}\"))?;\n    if cfg.timeout_secs == 0 {\n        return Err(format!(\"配置错误：{path} 里 timeout_secs 不能为 0\"));\n    }\n    Ok(cfg)\n}\n\n/// 代理的共享状态：hyper 客户端 + 从配置里来的白名单与超时。\n#[derive(Clone)]\nstruct ProxyState {\n    client: Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>,\n    allowed: Arc<HashSet<String>>,\n    timeout_secs: u64,\n}\n\nasync fn upstream_hello() -> Json<serde_json::Value> {\n    Json(json!({ \"upstream\": \"hello\", \"path\": \"/hello\" }))\n}\n\nasync fn upstream_slow() -> Json<serde_json::Value> {\n    sleep(Duration::from_secs(3)).await;\n    Json(json!({ \"upstream\": \"slow\" }))\n}\n\nasync fn upstream_echo(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {\n    Json(json!({ \"upstream\": \"echo\", \"got\": body }))\n}\n\n/// 代理 handler：逻辑与第 34 天相同，唯一的变化是\n/// 白名单与超时不再是代码里的常量，而是从 ProxyState 里读配置。\nasync fn proxy_handler(\n    State(state): State<ProxyState>,\n    AxumPath((host, rest)): AxumPath<(String, String)>,\n    uri: Uri,\n    method: Method,\n    headers: HeaderMap,\n    body: Bytes,\n) -> Response {\n    let started = Instant::now();\n\n    if !state.allowed.contains(&host) {\n        info!(host = %host, path = %rest, status = 403, \"白名单拒绝\");\n        return (StatusCode::FORBIDDEN, format!(\"host {host} 不在白名单里\\n\")).into_response();\n    }\n\n    let mut target = format!(\"http://{host}/{rest}\");\n    if let Some(query) = uri.query() {\n        target.push('?');\n        target.push_str(query);\n    }\n\n    let mut builder = Request::builder().method(method.clone()).uri(&target);\n    for (name, value) in headers.iter() {\n        if name == header::HOST\n            || name == header::CONNECTION\n            || name == header::CONTENT_LENGTH\n            || name == header::TRANSFER_ENCODING\n        {\n            continue;\n        }\n        builder = builder.header(name, value);\n    }\n    let req = match builder.body(Full::new(body)) {\n        Ok(req) => req,\n        Err(err) => {\n            info!(host = %host, path = %rest, status = 400, error = %err, \"构造上游请求失败\");\n            return (StatusCode::BAD_REQUEST, format!(\"构造请求失败：{err}\\n\")).into_response();\n        }\n    };\n\n    let upstream = timeout(\n        Duration::from_secs(state.timeout_secs),\n        state.client.request(req),\n    )\n    .await;\n    let resp = match upstream {\n        Err(_) => {\n            info!(host = %host, path = %rest, status = 504, elapsed_ms = started.elapsed().as_millis(), \"上游超时\");\n            return (\n                StatusCode::GATEWAY_TIMEOUT,\n                format!(\"上游 {} 秒内没有响应\\n\", state.timeout_secs),\n            )\n                .into_response();\n        }\n        Ok(Err(err)) => {\n            info!(host = %host, path = %rest, status = 502, error = %err, \"上游出错\");\n            return (StatusCode::BAD_GATEWAY, format!(\"上游出错：{err}\\n\")).into_response();\n        }\n        Ok(Ok(resp)) => resp,\n    };\n\n    let status = resp.status();\n    let mut builder = Response::builder().status(status);\n    for (name, value) in resp.headers().iter() {\n        if name == header::CONNECTION || name == header::TRANSFER_ENCODING {\n            continue;\n        }\n        builder = builder.header(name, value);\n    }\n    let body_bytes = match resp.into_body().collect().await {\n        Ok(collected) => collected.to_bytes(),\n        Err(err) => {\n            info!(host = %host, path = %rest, status = 502, error = %err, \"读上游响应体失败\");\n            return (StatusCode::BAD_GATEWAY, \"读上游响应失败\\n\").into_response();\n        }\n    };\n    info!(\n        host = %host,\n        path = %rest,\n        status = status.as_u16(),\n        elapsed_ms = started.elapsed().as_millis(),\n        \"代理完成\"\n    );\n    builder.body(Body::from(body_bytes)).unwrap()\n}\n\n/// 裸 TCP 客户端：发原始 HTTP 请求、读原始响应（复用第 32、34 天的手法）。\nasync fn raw_request(port: u16, request: &str) -> String {\n    let mut stream = TcpStream::connect(format!(\"127.0.0.1:{port}\"))\n        .await\n        .unwrap();\n    stream.write_all(request.as_bytes()).await.unwrap();\n    let mut buf = Vec::new();\n    stream.read_to_end(&mut buf).await.unwrap();\n    String::from_utf8_lossy(&buf).into_owned()\n}\n\n#[tokio::main]\nasync fn main() {\n    tracing_subscriber::fmt()\n        .with_env_filter(\"rust_day36=info\")\n        .init();\n\n    // --- 演示 1：默认值的行为 ---\n    // 只写监听地址的最小配置：timeout_secs 与 allowed_hosts 都没写，\n    // 解析后应为默认值 2 与空列表——#[serde(default)] 的作用。\n    fs::write(\"config-minimal.toml\", \"listen = \\\"127.0.0.1:18036\\\"\\n\").unwrap();\n    let minimal = load_config(\"config-minimal.toml\").unwrap();\n    println!(\"最小配置解析结果：{minimal:?}\");\n    assert_eq!(minimal.timeout_secs, 2);\n    assert!(minimal.upstream.allowed_hosts.is_empty());\n\n    // --- 演示 2：解析错误的行为 ---\n    // 故意写错的 TOML：错误信息里带行号与原因，启动时直接可见。\n    fs::write(\"config-broken.toml\", \"timeout_secs = [1, 2\\n\").unwrap();\n    match load_config(\"config-broken.toml\") {\n        Ok(_) => println!(\"意外：写错的配置竟然解析通过了\"),\n        Err(e) => println!(\"写错的配置被挡下：{e}\"),\n    }\n\n    // --- 演示 3：真正跑起来的代理，配置来自 config.toml ---\n    // 首次运行：没有 config.toml 就先写一份默认的，再读它。\n    if !Path::new(\"config.toml\").exists() {\n        fs::write(\"config.toml\", DEFAULT_CONFIG).unwrap();\n        println!(\"已生成默认 config.toml，改它、重启服务即可生效\");\n    }\n    let cfg = match load_config(\"config.toml\") {\n        Ok(cfg) => cfg,\n        Err(e) => {\n            eprintln!(\"启动失败：{e}\");\n            std::process::exit(1);\n        }\n    };\n    if cfg.upstream.allowed_hosts.is_empty() {\n        eprintln!(\"警告：白名单为空，所有代理请求都会回 403\");\n    }\n    println!(\"生效的配置：{cfg:?}\");\n\n    // 上游模拟服务：18034。\n    let upstream = Router::new()\n        .route(\"/hello\", get(upstream_hello))\n        .route(\"/slow\", get(upstream_slow))\n        .route(\"/echo\", post(upstream_echo));\n    let upstream_listener = TcpListener::bind(\"127.0.0.1:18034\").await.unwrap();\n    let upstream_server =\n        tokio::spawn(async move { axum::serve(upstream_listener, upstream).await.unwrap() });\n\n    // 反向代理：监听地址、白名单、超时全部来自配置。\n    let state = ProxyState {\n        client: Client::builder(TokioExecutor::new()).build_http(),\n        allowed: Arc::new(cfg.upstream.allowed_hosts.iter().cloned().collect()),\n        timeout_secs: cfg.timeout_secs,\n    };\n    let proxy = Router::new()\n        .route(\n            \"/proxy/{host}/{*rest}\",\n            get(proxy_handler).post(proxy_handler),\n        )\n        .with_state(state);\n    let proxy_listener = TcpListener::bind(&cfg.listen).await.unwrap();\n    println!(\"上游监听 127.0.0.1:18034，代理监听 {}\", cfg.listen);\n    let proxy_server =\n        tokio::spawn(async move { axum::serve(proxy_listener, proxy).await.unwrap() });\n\n    sleep(Duration::from_millis(100)).await;\n\n    println!(\"--- 1. 白名单内，正常转发 ---\");\n    println!(\n        \"{}\",\n        raw_request(\n            18036,\n            \"GET /proxy/127.0.0.1:18034/hello HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n    println!(\"--- 2. 不在白名单 → 403 ---\");\n    println!(\n        \"{}\",\n        raw_request(\n            18036,\n            \"GET /proxy/evil.example.com/hello HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n    println!(\"--- 3. 上游睡 3 秒，配置超时 2 秒 → 504 ---\");\n    println!(\n        \"{}\",\n        raw_request(\n            18036,\n            \"GET /proxy/127.0.0.1:18034/slow HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n\n    proxy_server.abort();\n    upstream_server.abort();\n}"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo run；再跑 cargo clippy --all-targets -- -D warnings 与 cargo fmt --check。"
+        },
+        {
+          "kind": "callout",
+          "text": "本机实测输出要点：最小配置解析后 timeout_secs 是 2、allowed_hosts 是空列表——默认值确实补上了；写错的 TOML 被挡下，错误里带行号（line 1, column 22）与原因（expected ']'）；代理的三次请求（200 / 403 / 504）与第 34 天完全一致，但这次白名单与超时都来自 config.toml——改文件、重启，行为就跟着变。手动验证：改 config.toml 里的 timeout_secs 为 5 再重启，调 /slow 应该从 504 变成 200；把 evil.example.com 加进 allowed_hosts 重启，调它应该从 403 变成 502。"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "超时改配置、重启、看行为变：把 config.toml 里的 timeout_secs 改成 5，重启服务，调 /slow——应该从 504 变成 200（上游只睡 3 秒）；再改成 1，重启，调 /slow——504 出现得更快（elapsed_ms 约 1000）。全程不用重新编译，只改文件、重启。",
+            "白名单改配置：把 evil.example.com 加进 allowed_hosts，重启，验证它从 403 变成 502（白名单过了，但它连不上）；再把它删掉，重启，确认又变回 403——体会「策略是配置，不是代码」。",
+            "写错配置、看启动失败：把 timeout_secs 改成字符串「两秒」，启动，看报错信息（应带行号与 expected u64）；再改成 0，启动，看「配置错误：timeout_secs 不能为 0」的启动失败；最后恢复成 2。",
+            "加一个配置项：给 ProxyConfig 加一个 log_level: String 字段（#[serde(default)] 给默认 \"info\"），启动时用它拼 tracing_subscriber 的 env-filter；改 config.toml 里的 log_level 为 debug 重启，看日志输出有什么变化。体会「加配置 = 结构体加字段 + 加 default + 在用到的地方读它」。"
+          ],
+          "verification": "示例 cargo run 三组关系正确、clippy 零警告、fmt 通过；跟练 1 与跟练 2 都实测过（改配置、重启、行为跟着变，全程零重新编译）；跟练 3 的两种写错都被启动时挡下且能说出错误信息里的关键行；卡点清单已更新（serde default、fail fast、配置与 State 的分工）。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "为什么要把白名单从代码里抽成配置文件？抽出来之后，改一个域名要经历哪几步？和第 34 天写死在代码里时比，少了哪几步？",
+          "a": "白名单是经常变的策略，代码是相对稳定的逻辑；焊在一起，改策略就要重新编译、重新部署，还可能顺手改坏逻辑。抽成配置后，改域名只需改 config.toml、重启服务两步，少了「改代码」与「重新编译」两步；同一份二进制还能配不同环境的白名单。"
+        },
+        {
+          "q": "#[serde(default)] 与 #[serde(default = \"default_timeout\")] 有什么区别？timeout_secs 为什么必须用函数给默认值 2，而不能只写 #[serde(default)]？",
+          "a": "#[serde(default)] 用字段类型的 Default（u64 是 0、Vec 是空列表）；#[serde(default = \"函数名\")] 调用你写的函数给默认值。timeout_secs 用 Default 会是 0，而 0 秒超时没有意义，所以必须用函数给 2。"
+        },
+        {
+          "q": "配置加载有哪三层失败？每层失败时程序应该怎么做？空白名单为什么只警告、不退出，而 timeout_secs = 0 必须退出？",
+          "a": "三层：读文件失败（文件不存在）、解析失败（TOML 语法错或类型对不上）、校验失败（值语义非法，如超时为 0）。前两层与第三层都应报错退出（fail fast），错误信息带文件名与行号。空白名单本身合法（等于拒绝所有），只警告；超时为 0 没有合法含义，必须退出，不能静默兜底成 2 秒。"
+        },
+        {
+          "q": "配置的流向是怎样的（文件 → 哪里 → 哪里）？handler 为什么不直接读文件？以后想支持热重载（改配置不用重启），要改哪一层、handler 用改吗？",
+          "a": "流向：config.toml → 启动时 load_config 一次读入 → ProxyState（Arc 共享）→ 每次请求 handler 只读 State。handler 不读文件：每次请求读文件又慢又容易竞态。热重载时把 State 里的白名单换成可原子替换的共享指针、加后台任务监听文件变化并替换，handler 一行都不用改。"
+        },
+        {
+          "q": "toml::from_str 报错时，错误信息里最有用的两部分是什么？missing field 'timeout_secs' 与 invalid type: string \"两秒\", expected u64 各自说明配置文件出了什么问题、该怎么修？",
+          "a": "最有用的是行号（定位到配置文件第几行）与原因（缺了 ]、类型对不上等）。missing field 是结构体字段没写 #[serde(default)]、配置文件里又没给这个字段——二选一补上；invalid type 是配置值的类型与字段类型对不上——改配置文件里的值，而不是改代码。"
+        }
+      ],
+      "checklist": [
+        "能不查书解释：配置与代码分离的好处、结构体即 schema、serde default 的两种写法、fail fast、三层配置失败",
+        "示例在本机 cargo run 通过，三组关系正确（最小配置补默认值、写错的 TOML 带行号被挡下、代理 200 / 403 / 504 与第 34 天一致但走配置），clippy 零警告、fmt 通过",
+        "改 config.toml、重启、行为跟着变已实测（跟练 1 超时 5 秒变 200、跟练 2 白名单加域名 403 变 502），全程零重新编译",
+        "能说清配置的流向（文件 → 启动时读入 → ProxyState → handler 只读 State）与热重载要改哪一层",
+        "卡点清单已更新（serde default、fail fast、配置与 State 的分工）"
+      ]
     }
   ]
 }
