@@ -7366,6 +7366,215 @@
         "能说清配置的流向（文件 → 启动时读入 → ProxyState → handler 只读 State）与热重载要改哪一层",
         "卡点清单已更新（serde default、fail fast、配置与 State 的分工）"
       ]
+    },
+    {
+      "dayNumber": 37,
+      "weekNumber": 6,
+      "title": "项目 3 实操（下·续）：响应体流式透传与全程超时",
+      "lessonDate": "2026-12-01",
+      "goal": "把代理的响应体改成流式透传，并把超时升级成头部超时加帧间超时两档",
+      "summary": "响应体不再整块收进内存，帧到了就发；帧间超时管住停住不动的连接，代价是中途出错只能截断、改不了状态码。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "detail": "读第 1-2 节：为什么不能整块收、Body 就是 Stream",
+              "label": "流式透传的动机与机制",
+              "minutes": "15 分钟"
+            },
+            {
+              "detail": "读第 3-4 节：头部超时 vs 帧间超时、流式中途出错怎么办",
+              "label": "两档超时与流式的代价",
+              "minutes": "15 分钟"
+            },
+            {
+              "detail": "敲一遍可运行示例（cargo run / clippy / fmt 三项全过），看五组演示，做跟练与自测题",
+              "label": "代码验证与自测",
+              "minutes": "30 分钟"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "核心讲解"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 为什么不能先收完整再转发：内存、首字节延迟、背压"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 36 天的代理在拿到上游响应后先用 .collect() 把整个响应体收进一个 Vec，再原样发给客户端。小响应看不出问题，大响应有三个毛病。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "内存：响应体多大，代理就先占多少内存。上游回一个 500MB 的文件，代理先吃 500MB；并发 100 个这样的请求，就是 50GB——代理还没开始转发就先把自己撑死了。网关的内存应该是“同时在飞的帧数 × 帧大小”，而不是“同时在飞的响应体大小之和”。",
+            "首字节延迟（TTFB）：客户端要等到上游的最后一个字节到达代理，才能看到第一个字节。LLM 流式输出、视频、大文件下载这些场景下，用户盯着空白等几秒甚至几十秒。流式透传时第一个字节几乎是“上游发出后立刻”到达客户端，TTFB 从“总耗时”变成“第一帧到达的时间”。",
+            "背压缺失：缓冲模式下，上游生产多快、代理的内存就涨多快，下游读得慢也挡不住上游——生产与消费之间没有反馈。流式模式下，下游读得慢，帧就积在 tokio 的通道里，hyper 会停止向上游要数据，压力自然传回上游——这就是背压，流式系统里内存恒定的根本原因。"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "对照 C/C++：curl 下载大文件是边读边写（CURLOPT_WRITEFUNCTION 回调，每到一块数据就写磁盘）；C 里手写下载也是 read() 循环 + write()，而不是先 malloc(size) 再一次性 read()。nginx 的 proxy_buffering off 就是这个开关——关掉缓冲、边收边发。Rust 里 hyper 的响应体天生就是流，.collect() 反而是“多此一举地把它变回整块”。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. hyper 的 Body 就是一个 Stream：帧、StreamBody、Body::new"
+        },
+        {
+          "kind": "paragraph",
+          "text": "流式透传的链条只有三步：into_data_stream() 把 hyper 的响应体变成数据帧的 Stream；StreamBody::new 把帧流包回符合 http_body::Body 的体；Body::new 把它装进 axum 的响应。链条里没有任何 .collect()，帧从上游 socket 到客户端 socket 中间只经过几次移动，没有整块拷贝。"
+        },
+        {
+          "kind": "code",
+          "caption": "handler 后半段：响应头先透传，响应体走流式",
+          "lang": "rust",
+          "code": "let frame_timeout = Duration::from_secs(state.frame_timeout_secs);\nlet data_stream = resp.into_body().into_data_stream();\nlet timed = data_stream.timeout(frame_timeout);\nlet mapped = timed.map(|item| match item {\n    Ok(Ok(bytes)) => Ok(Frame::data(bytes)),\n    Ok(Err(err)) => Err(io::Error::other(err)),\n    Err(_) => {\n        warn!(\"响应体流式转发中断：上游超过 1 秒没有新数据\");\n        Err(io::Error::new(\n            io::ErrorKind::TimedOut,\n            \"上游响应体停顿超过 1 秒\",\n        ))\n    }\n});\nlet body = Body::new(StreamBody::new(mapped));"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "into_data_stream() 只取数据帧：HTTP 里除了数据帧还有 trailers 帧（响应尾部的附加头），会被丢掉；要连 trailers 一起透传得用 into_stream()（留作跟练 4）。",
+            "Bytes 是零拷贝的：引用计数的 buffer，切片与克隆都不拷贝底层数据，帧从上游到客户端，数据本身只在内存里待一份。",
+            "chunked 编码是 hyper 自动加的：演示 3 里客户端读到的 8\\r\\nchunk-1\\n\\r\\n，前面的 8 是十六进制的帧长度；代理要把上游响应头里的 transfer-encoding 剥掉，因为分块方式由下游的 hyper 重新决定。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 超时要分两档：头部超时 vs 帧间超时"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 34 天的 timeout 只包住 client.request(req) 这一步——也就是只等“响应头”。响应头到了、响应体一帧一帧慢慢滴，原来的超时管不着：一个连接可以在“头已到、体停住”的状态下永远占着不放。今天加第二档：tokio-stream 的 StreamExt::timeout 包住整个流，每次 poll_next 都重新计时——等到一帧，计时器重置；超过 1 秒没等到下一帧，流返回一个 Elapsed 错误。这叫“不活跃超时”，不是“总耗时超时”。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "为什么不是总超时：一个合法的大文件下载可能持续 10 分钟，总超时 5 秒会把它误杀；帧间超时只杀“停住不动”的连接——只要每帧间隔小于 1 秒，10 分钟的下载安然无恙。",
+            "对照 C：SO_RCVTIMEO 是每次 recv() 的超时，不是整个连接的超时；curl --max-time 是总超时，而 --speed-limit + --speed-time 是“低速超时”——帧间超时就是后者的思路。",
+            "配的时候要留余量：帧间超时必须大于上游正常的帧间隔。演示里涓流每 700ms 一帧，帧间超时配 1 秒，正常流动不触发；停顿 3 秒才触发。",
+            "错误类型要统一：StreamBody 要求流的每一项是 Result<Frame<Bytes>, E>，且 E 能 Into<BoxError>。map 里三条分支——正常帧包成 Frame::data，上游连接错误用 io::Error::other 包起来，等一帧超时用 ErrorKind::TimedOut 的 io::Error 包起来。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "4. 流式透传的代价：状态码发出就改不了了"
+        },
+        {
+          "kind": "paragraph",
+          "text": "流式不是免费的午餐，它有一个缓冲版没有的硬代价：响应头一旦发出，状态码就改不了了。HTTP 协议里没有“撤回响应头”这个操作。缓冲版在发任何字节之前就知道“上游是不是出错了”，出错就回一个干净的 502；流式版在响应头到达的那一刻就把它发出去了，响应体中途出错，客户端已经拿到 200 + 一部分 body——代理没法把它改成 502，只能直接断开连接。演示 4 就是这个场面：客户端拿到 200 OK + 第一帧，然后在 1000ms 时连接断了，body 被截断，末尾没有 chunked 的结束帧 0\\r\\n\\r\\n。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "大文件下载、视频、LLM 流式输出、日志流 → 流式：内存恒定、首字节快；中途截断的代价可接受（客户端能续传或重试）。",
+            "小 JSON API、需要先校验再返回的场景 → 缓冲：出错能回干净的 502；响应体小，内存与延迟代价微不足道。",
+            "需要改写响应体的路由（注入凭据、改写 JSON）→ 缓冲：改写的前提就是“先拿到完整 body”，流式改写要复杂得多。",
+            "网关的常见做法是默认流式，但对“需要改写响应体”的路由单独走缓冲——第 11-12 周的毕业项目（出站网关完整版，加凭据注入）会正面遇到这个取舍。"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "补偿措施：中途断开时服务端至少要打一条 WARN 日志（示例里 map 的超时分支打了 warn!）。否则线上排障时，客户端说“响应截了一半”，服务端日志里什么都没有，根本没法定位是上游停了、还是代理断了。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 常见误解与编译报错读法"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "「流式就是把 collect 换成 StreamBody 就行」——错。还要处理超时、错误类型统一、响应头透传规则（剥掉 transfer-encoding）。",
+            "「timeout 包住整个 handler 就能管全程」——错。timeout 包住 client.request() 只等响应头；响应体是之后才一个个 poll 出来的帧，要给流本身加 timeout。",
+            "「帧间超时就是总超时」——错。帧间超时每等到一帧就重置计时；总超时从请求开始计时、一直走到结束。合法的长下载需要前者宽松、后者根本不设。",
+            "「响应体中途出错也能回 502」——错。头已发出，状态码改不了；只能截断连接 + 打日志。想要 502，必须在发头之前就发现错误（缓冲）。",
+            "「into_data_stream() 拿到的是完整 body」——错。拿到的是数据帧的流；trailers 被丢掉；要 trailers 用 into_stream()。",
+            "「chunked 长度前缀是代理拼的」——错。是 hyper 在发 chunked 响应时自动加的；8\\r\\nchunk-1\\n\\r\\n 里的 8 是十六进制字节数。",
+            "报错读法：Body::new(StreamBody::new(...)) 报 trait bound 不满足——检查流的 Item 是不是 Result<Frame<Bytes>, E> 且 E: Into<BoxError>（常见漏点：map 里忘了用 Frame::data(bytes) 包一层）；timeout 方法找不到——tokio-stream 的 time feature 没开（Cargo.toml 里补 features = [\"time\"]）；cannot find method 'into_data_stream'——漏了 use http_body_util::BodyExt;；clippy 报 this can be std::io::Error::other(_)——io::Error::new(ErrorKind::Other, err) 改成 io::Error::other(err)。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "可运行代码示例"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面这份代码已在本机实际验证通过：cargo run（axum 0.8.9、hyper 1.13.0、hyper-util 0.1.21、tokio 1.54.1、tokio-stream 0.1.19、toml 0.8.23）、cargo clippy --all-targets -- -D warnings、cargo fmt --check 三项全过。照抄就能跑，需要联网下载依赖（首次编译约 1 分钟）。"
+        },
+        {
+          "kind": "code",
+          "caption": "新建工程",
+          "lang": "bash",
+          "code": "cargo new rust-day37 --bin\ncd rust-day37"
+        },
+        {
+          "kind": "code",
+          "caption": "Cargo.toml（在第 36 天的基础上只加了一个带 time feature 的 tokio-stream）",
+          "lang": "toml",
+          "code": "[package]\nname = \"rust-day37\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.8\"\ntokio = { version = \"1\", features = [\"full\"] }\ntokio-stream = { version = \"0.1\", features = [\"time\"] }\nserde = { version = \"1\", features = [\"derive\"] }\nserde_json = \"1\"\ntoml = \"0.8\"\nhyper = { version = \"1\", features = [\"client\", \"http1\"] }\nhyper-util = { version = \"0.1\", features = [\"client\", \"client-legacy\", \"tokio\"] }\nhttp-body-util = \"0.1\"\ntracing = \"0.1\"\ntracing-subscriber = { version = \"0.3\", features = [\"env-filter\"] }\n"
+        },
+        {
+          "kind": "code",
+          "caption": "src/main.rs 完整代码",
+          "lang": "rust",
+          "code": "//! 第 37 天 · 项目 3 实操（下·续）：响应体流式透传与全程超时。\n//!\n//! 第 36 天的代理有个隐藏问题：拿到上游响应后，先用\n//! `.collect().await` 把整个响应体收进内存，再原样发给客户端。\n//! 今天改掉它：\n//! 1. 流式透传：上游的响应体在 hyper 里本身就是一个数据帧的\n//!    Stream——`into_data_stream()` 拿出来，用 `StreamBody` 包一层\n//!    交给 axum，帧到了就发，不用等收完；大响应不再整块占内存，\n//!    客户端也不用等到最后一个字节才看到第一个字节；\n//! 2. 超时覆盖全程：第 34 天的 `timeout` 只包住 `client.request()`，\n//!    也就是只等\"响应头\"；响应头到了、响应体一帧一帧慢慢滴，\n//!    原来的超时管不着。今天加一道\"帧间超时\"：每一帧单独计时，\n//!    超过 1 秒没等到下一帧就断开——这是\"不活跃超时\"，对应 C 里\n//!    给 socket 设 `SO_RCVTIMEO` 的思路；\n//! 3. 流式的代价：响应头一旦发出，状态码就改不了了——响应体中途\n//!    出错，只能截断连接，变不成 502；所以流式与缓冲各有适用场景，\n//!    不是谁取代谁。\n//!\n//! 运行：`cargo run`（axum 0.8、hyper 1.x、tokio 1.x、tokio-stream 0.1）。\n//! 首次运行会在当前目录生成一份默认 `config.toml`。\n\nuse std::{\n    collections::HashSet,\n    fs, io,\n    path::Path,\n    sync::Arc,\n    time::{Duration, Instant},\n};\n\nuse axum::{\n    body::{Body, Bytes},\n    extract::{Path as AxumPath, State},\n    http::{header, HeaderMap, Method, StatusCode, Uri},\n    response::{IntoResponse, Json, Response},\n    routing::get,\n    Router,\n};\nuse http_body_util::{BodyExt, Full, StreamBody};\nuse hyper::{body::Frame, Request};\nuse hyper_util::{client::legacy::Client, rt::TokioExecutor};\nuse serde::Deserialize;\nuse serde_json::json;\nuse tokio::{\n    io::{AsyncReadExt, AsyncWriteExt},\n    net::{TcpListener, TcpStream},\n    time::{sleep, timeout},\n};\nuse tokio_stream::StreamExt;\nuse tracing::{info, warn};\n\n/// 默认监听地址。\nfn default_listen() -> String {\n    \"127.0.0.1:18037\".to_string()\n}\n\n/// 默认头部超时秒数：等响应头最多等多久。\nfn default_header_timeout() -> u64 {\n    2\n}\n\n/// 默认帧间超时秒数：等下一帧数据最多等多久。\nfn default_frame_timeout() -> u64 {\n    1\n}\n\n/// 代理的完整配置。注意第 36 天的 `timeout_secs` 改名了：\n/// 它只管\"等响应头\"，所以现在叫 `header_timeout_secs`；\n/// 新加的 `frame_timeout_secs` 管\"等下一帧数据\"。\n#[derive(Debug, Deserialize)]\nstruct ProxyConfig {\n    #[serde(default = \"default_listen\")]\n    listen: String,\n    #[serde(default = \"default_header_timeout\")]\n    header_timeout_secs: u64,\n    #[serde(default = \"default_frame_timeout\")]\n    frame_timeout_secs: u64,\n    #[serde(default)]\n    upstream: UpstreamConfig,\n}\n\n#[derive(Debug, Deserialize, Default)]\nstruct UpstreamConfig {\n    #[serde(default)]\n    allowed_hosts: Vec<String>,\n}\n\n/// 默认配置文件的文本：首次运行时写到 config.toml。\nconst DEFAULT_CONFIG: &str = r#\"# 项目 3 反向代理的配置文件\n# 监听地址\nlisten = \"127.0.0.1:18037\"\n# 等上游响应头最多 2 秒\nheader_timeout_secs = 2\n# 等上游响应体下一帧最多 1 秒（帧间超时）\nframe_timeout_secs = 1\n\n[upstream]\n# 白名单：只允许代理到这些 host（host 含端口）\nallowed_hosts = [\"127.0.0.1:18034\", \"127.0.0.1:19999\"]\n\"#;\n\n/// 读配置文件并解析（与第 36 天相同，字段改名而已）。\nfn load_config(path: &str) -> Result<ProxyConfig, String> {\n    let text = fs::read_to_string(path).map_err(|e| format!(\"读配置文件 {path} 失败：{e}\"))?;\n    let cfg: ProxyConfig =\n        toml::from_str(&text).map_err(|e| format!(\"解析配置文件 {path} 失败：{e}\"))?;\n    if cfg.header_timeout_secs == 0 || cfg.frame_timeout_secs == 0 {\n        return Err(format!(\n            \"配置错误：{path} 里 header_timeout_secs 与 frame_timeout_secs 都不能为 0\"\n        ));\n    }\n    Ok(cfg)\n}\n\n/// 代理的共享状态：hyper 客户端 + 从配置里来的白名单与两档超时。\n#[derive(Clone)]\nstruct ProxyState {\n    client: Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>,\n    allowed: Arc<HashSet<String>>,\n    header_timeout_secs: u64,\n    frame_timeout_secs: u64,\n}\n\nasync fn upstream_hello() -> Json<serde_json::Value> {\n    Json(json!({ \"upstream\": \"hello\", \"path\": \"/hello\" }))\n}\n\n/// 响应头慢 3 秒才来：测\"头部超时\"。\nasync fn upstream_slow_headers() -> Json<serde_json::Value> {\n    sleep(Duration::from_secs(3)).await;\n    Json(json!({ \"upstream\": \"slow-headers\" }))\n}\n\n/// 每 700ms 吐一帧、共 5 帧：测\"流式透传是不是真的在流\"。\nasync fn upstream_trickle() -> Body {\n    let stream = tokio_stream::iter(1..=5).then(|i| async move {\n        sleep(Duration::from_millis(700)).await;\n        Ok::<_, io::Error>(Bytes::from(format!(\"chunk-{i}\\n\")))\n    });\n    Body::from_stream(stream)\n}\n\n/// 第一帧马上来，第二帧要等 3 秒：测\"帧间超时\"会不会中途断开。\nasync fn upstream_stall() -> Body {\n    let stream = tokio_stream::iter(1..=3).then(|i| async move {\n        if i > 1 {\n            sleep(Duration::from_secs(3)).await;\n        }\n        Ok::<_, io::Error>(Bytes::from(format!(\"stall-chunk-{i}\\n\")))\n    });\n    Body::from_stream(stream)\n}\n\n/// 20 帧 × 64KB、每帧间隔 50ms：测大响应是不是还整块占内存。\nasync fn upstream_big() -> Body {\n    let chunk = Bytes::from(vec![b'x'; 65536]);\n    let stream = tokio_stream::iter(0..20).then(move |_| {\n        let chunk = chunk.clone();\n        async move {\n            sleep(Duration::from_millis(50)).await;\n            Ok::<_, io::Error>(chunk)\n        }\n    });\n    Body::from_stream(stream)\n}\n\n/// 代理 handler：与第 36 天相比，变化只在\"拿到上游响应之后\"。\nasync fn proxy_handler(\n    State(state): State<ProxyState>,\n    AxumPath((host, rest)): AxumPath<(String, String)>,\n    uri: Uri,\n    method: Method,\n    headers: HeaderMap,\n    body: Bytes,\n) -> Response {\n    let started = Instant::now();\n\n    if !state.allowed.contains(&host) {\n        info!(host = %host, path = %rest, status = 403, \"白名单拒绝\");\n        return (StatusCode::FORBIDDEN, format!(\"host {host} 不在白名单里\\n\")).into_response();\n    }\n\n    let mut target = format!(\"http://{host}/{rest}\");\n    if let Some(query) = uri.query() {\n        target.push('?');\n        target.push_str(query);\n    }\n\n    let mut builder = Request::builder().method(method.clone()).uri(&target);\n    for (name, value) in headers.iter() {\n        if name == header::HOST\n            || name == header::CONNECTION\n            || name == header::CONTENT_LENGTH\n            || name == header::TRANSFER_ENCODING\n        {\n            continue;\n        }\n        builder = builder.header(name, value);\n    }\n    let req = match builder.body(Full::new(body)) {\n        Ok(req) => req,\n        Err(err) => {\n            info!(host = %host, path = %rest, status = 400, error = %err, \"构造上游请求失败\");\n            return (StatusCode::BAD_REQUEST, format!(\"构造请求失败：{err}\\n\")).into_response();\n        }\n    };\n\n    // 第一档超时：只等响应头。头没来 = 上游整体没响应，504。\n    let resp = match timeout(\n        Duration::from_secs(state.header_timeout_secs),\n        state.client.request(req),\n    )\n    .await\n    {\n        Err(_) => {\n            info!(host = %host, path = %rest, status = 504, elapsed_ms = started.elapsed().as_millis(), \"等响应头超时\");\n            return (\n                StatusCode::GATEWAY_TIMEOUT,\n                format!(\"上游 {} 秒内没有响应头\\n\", state.header_timeout_secs),\n            )\n                .into_response();\n        }\n        Ok(Err(err)) => {\n            info!(host = %host, path = %rest, status = 502, error = %err, \"上游出错\");\n            return (StatusCode::BAD_GATEWAY, format!(\"上游出错：{err}\\n\")).into_response();\n        }\n        Ok(Ok(resp)) => resp,\n    };\n\n    // 响应头到了：状态码与响应头先原样透传，响应体走流式。\n    // 注意这里没有 `.collect()`——响应体不再整块收进内存。\n    let status = resp.status();\n    let mut builder = Response::builder().status(status);\n    for (name, value) in resp.headers().iter() {\n        if name == header::CONNECTION || name == header::TRANSFER_ENCODING {\n            continue;\n        }\n        builder = builder.header(name, value);\n    }\n\n    // 第二档超时：帧间超时。`into_data_stream()` 把响应体变成\n    // `Stream<Item = Result<Bytes, hyper::Error>>`；`timeout()` 给\n    // 每一帧单独计时——超过 1 秒没等到下一帧，流就返回超时错误。\n    let frame_timeout = Duration::from_secs(state.frame_timeout_secs);\n    let data_stream = resp.into_body().into_data_stream();\n    let timed = data_stream.timeout(frame_timeout);\n    let mapped = timed.map(|item| match item {\n        Ok(Ok(bytes)) => Ok(Frame::data(bytes)),\n        Ok(Err(err)) => Err(io::Error::other(err)),\n        Err(_) => {\n            warn!(\"响应体流式转发中断：上游超过 1 秒没有新数据\");\n            Err(io::Error::new(\n                io::ErrorKind::TimedOut,\n                \"上游响应体停顿超过 1 秒\",\n            ))\n        }\n    });\n    // `StreamBody` 把数据帧的流包成一个符合 `http_body::Body` 的体，\n    // `Body::new` 再把它装进 axum 的响应——帧到了就发，不用等收完。\n    let body = Body::new(StreamBody::new(mapped));\n    info!(\n        host = %host,\n        path = %rest,\n        status = status.as_u16(),\n        elapsed_ms = started.elapsed().as_millis(),\n        \"响应头已发出，开始流式转发响应体\"\n    );\n    builder.body(body).unwrap()\n}\n\n/// 裸 TCP 客户端：发原始 HTTP 请求、读完整响应（复用第 32、34 天的手法）。\nasync fn raw_request(port: u16, request: &str) -> String {\n    let mut stream = TcpStream::connect(format!(\"127.0.0.1:{port}\"))\n        .await\n        .unwrap();\n    stream.write_all(request.as_bytes()).await.unwrap();\n    let mut buf = Vec::new();\n    stream.read_to_end(&mut buf).await.unwrap();\n    String::from_utf8_lossy(&buf).into_owned()\n}\n\n/// 裸 TCP 客户端（逐段读）：先逐字节读响应头，再一 `read()` 一段地\n/// 读响应体、每段打印到达时间与字节数——用来证明响应体是\"流\"着来的。\nasync fn raw_request_chunked(port: u16, request: &str, show_content: bool) {\n    let mut stream = TcpStream::connect(format!(\"127.0.0.1:{port}\"))\n        .await\n        .unwrap();\n    stream.write_all(request.as_bytes()).await.unwrap();\n\n    // 先读响应头（读到第一个空行）。\n    let mut head = Vec::new();\n    let mut byte = [0u8; 1];\n    loop {\n        stream.read_exact(&mut byte).await.unwrap();\n        head.push(byte[0]);\n        if head.ends_with(b\"\\r\\n\\r\\n\") {\n            break;\n        }\n    }\n    println!(\"响应头：\\n{}\", String::from_utf8_lossy(&head));\n\n    // 再逐段读响应体：每次 read() 返回就记一笔时间与字节数。\n    let started = Instant::now();\n    let mut buf = vec![0u8; 65536];\n    let mut total = 0usize;\n    let mut reads = 0usize;\n    loop {\n        match stream.read(&mut buf).await {\n            Ok(0) => break, // 对端关闭：响应体结束（或中途断开）。\n            Ok(n) => {\n                reads += 1;\n                total += n;\n                if show_content {\n                    let text = String::from_utf8_lossy(&buf[..n]);\n                    println!(\n                        \"  +{:>5}ms 第 {reads} 次读到 {n} 字节：{}\",\n                        started.elapsed().as_millis(),\n                        text.escape_debug()\n                    );\n                } else {\n                    println!(\n                        \"  +{:>5}ms 第 {reads} 次读到 {n} 字节\",\n                        started.elapsed().as_millis()\n                    );\n                }\n            }\n            Err(e) => {\n                println!(\"  读出错：{e}\");\n                break;\n            }\n        }\n    }\n    println!(\n        \"  结束：共 {total} 字节，分 {reads} 次读到，总耗时 {}ms\",\n        started.elapsed().as_millis()\n    );\n}\n\n#[tokio::main]\nasync fn main() {\n    tracing_subscriber::fmt()\n        .with_env_filter(\"rust_day37=info\")\n        .init();\n\n    if !Path::new(\"config.toml\").exists() {\n        fs::write(\"config.toml\", DEFAULT_CONFIG).unwrap();\n        println!(\"已生成默认 config.toml（头部超时 2 秒、帧间超时 1 秒）\");\n    }\n    let cfg = match load_config(\"config.toml\") {\n        Ok(cfg) => cfg,\n        Err(e) => {\n            eprintln!(\"启动失败：{e}\");\n            std::process::exit(1);\n        }\n    };\n    println!(\"生效的配置：{cfg:?}\");\n\n    // 上游模拟服务：18034。\n    let upstream = Router::new()\n        .route(\"/hello\", get(upstream_hello))\n        .route(\"/slow-headers\", get(upstream_slow_headers))\n        .route(\"/trickle\", get(upstream_trickle))\n        .route(\"/stall\", get(upstream_stall))\n        .route(\"/big\", get(upstream_big));\n    let upstream_listener = TcpListener::bind(\"127.0.0.1:18034\").await.unwrap();\n    let upstream_server =\n        tokio::spawn(async move { axum::serve(upstream_listener, upstream).await.unwrap() });\n\n    // 反向代理：监听地址、白名单、两档超时全部来自配置。\n    let state = ProxyState {\n        client: Client::builder(TokioExecutor::new()).build_http(),\n        allowed: Arc::new(cfg.upstream.allowed_hosts.iter().cloned().collect()),\n        header_timeout_secs: cfg.header_timeout_secs,\n        frame_timeout_secs: cfg.frame_timeout_secs,\n    };\n    let proxy = Router::new()\n        .route(\n            \"/proxy/{host}/{*rest}\",\n            get(proxy_handler).post(proxy_handler),\n        )\n        .with_state(state);\n    let proxy_listener = TcpListener::bind(&cfg.listen).await.unwrap();\n    println!(\"上游监听 127.0.0.1:18034，代理监听 {}\", cfg.listen);\n    let proxy_server =\n        tokio::spawn(async move { axum::serve(proxy_listener, proxy).await.unwrap() });\n\n    sleep(Duration::from_millis(100)).await;\n\n    println!(\"--- 1. 小响应，正常转发 ---\");\n    println!(\n        \"{}\",\n        raw_request(\n            18037,\n            \"GET /proxy/127.0.0.1:18034/hello HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n\n    println!(\"--- 2. 响应头 3 秒才来，头部超时 2 秒 → 504 ---\");\n    let started = Instant::now();\n    println!(\n        \"{}\",\n        raw_request(\n            18037,\n            \"GET /proxy/127.0.0.1:18034/slow-headers HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n    println!(\"  （本次请求总耗时 {}ms）\", started.elapsed().as_millis());\n\n    println!(\"--- 3. 涓流响应：5 帧、每帧间隔 700ms，看帧是不是陆续到达 ---\");\n    raw_request_chunked(\n        18037,\n        \"GET /proxy/127.0.0.1:18034/trickle HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\",\n        true,\n    )\n    .await;\n\n    println!(\"--- 4. 停顿响应：第一帧马上来，第二帧要等 3 秒，帧间超时 1 秒 → 中途断开 ---\");\n    raw_request_chunked(\n        18037,\n        \"GET /proxy/127.0.0.1:18034/stall HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\",\n        true,\n    )\n    .await;\n\n    println!(\"--- 5. 大响应：20 帧 × 64KB，看是不是逐帧到达、不用整块等 ---\");\n    raw_request_chunked(\n        18037,\n        \"GET /proxy/127.0.0.1:18034/big HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\",\n        false,\n    )\n    .await;\n\n    proxy_server.abort();\n    upstream_server.abort();\n}\n"
+        },
+        {
+          "kind": "code",
+          "caption": "运行方法",
+          "lang": "bash",
+          "code": "cargo run\ncargo clippy --all-targets -- -D warnings\ncargo fmt --check"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本机实测 cargo run 输出的关键关系：演示 2 的 504 在 2001ms 准时触发（头部超时只等响应头）；演示 3 的 5 帧分别在 701 / 1403 / 2104 / 2805 / 3507ms 到达——帧是陆续到的，不是 3.5 秒后一次到的（流式透传的直接证据），每帧前面的 8 是 chunked 的十六进制长度，最后的 0\\r\\n\\r\\n 是 chunked 结束帧；演示 4 只拿到第一帧（19 字节），在 1000ms 被帧间超时截断、没有结束帧，服务端同时打了一条 WARN 日志；演示 5 的 1.28MB 在约 1 秒内逐帧到达、第一帧 50ms 就到了（缓冲版要等到最后一帧才发第一字节）。完整输出见 Markdown 存档。"
+        },
+        {
+          "kind": "callout",
+          "text": "注意：演示 5 的具体分段次数受 TCP 分段影响、每次跑略有不同，关键看时间戳是逐帧递进的。手动验证：把示例改成常驻服务（删掉内置客户端调用和最后的 abort），cargo run 后用 curl -v 看 chunked 响应是不是逐行吐出来；再把 frame_timeout_secs 改成 5 重启，看 /stall 能不能完整收到 3 帧。"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "帧间超时改小、看误杀：把 config.toml 里的 frame_timeout_secs 改成 0.5（小于涓流间隔 700ms），重启，调 /trickle——应该在第二帧之前就被断开（只拿到第一帧 + WARN 日志）；再改回 1，重启，确认 5 帧又能完整收到。体会“帧间超时要大于上游正常帧间隔”。",
+            "停顿改短、看通过：把上游 /stall 里第二帧前的停顿从 3 秒改成 0.5 秒（小于帧间超时 1 秒），重启，调 /stall——应该完整收到 3 帧；体会“帧间超时杀的是停住不动的连接，不是慢连接”。",
+            "加一个“缓冲模式”开关：配置里加 buffer_response: bool 字段（#[serde(default)]，默认 false）；为 true 时 handler 走第 36 天的老路（resp.into_body().collect().await 后整块返回），中途出错时回 502；对比两种模式下 /stall 的客户端表现（流式：200 + 截断；缓冲：干净的 502）。体会“什么时候该缓冲”。",
+            "透传 trailers：把 handler 里的 into_data_stream() 换成 into_stream()，在 map 里让 Frame::trailers 的帧直接 Ok(frame) 透传（数据帧照旧包 Frame::data）；再在上游加一个发 trailer 的端点（用 Frame::trailers 拼一个 x-checksum 之类的 trailer 头），调它验证 trailer 能到达客户端。体会“数据帧与 trailers 帧走的是同一条流”。"
+          ],
+          "verification": "示例 cargo run 五组演示正确、clippy 零警告、fmt 通过；跟练 1 与跟练 2 都实测过（帧间超时改小会误杀正常涓流、停顿改短能完整通过）；跟练 3 能说清两种模式下 /stall 的客户端表现差异；卡点清单已更新（into_data_stream / StreamBody / 帧间超时 / 流式与缓冲的选型）。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "第 36 天的代理为什么对大响应不友好？从内存、首字节延迟、背压三个角度说。",
+          "a": "内存：整块收进内存，响应体多大占多少，并发一多就撑死；首字节延迟：最后一个字节到了才发第一个字节，TTFB 被拉到总耗时；背压：上游生产多快、内存涨多快，下游读得慢也挡不住。"
+        },
+        {
+          "q": "into_data_stream()、StreamBody、Body::new 各自在流式链条里起什么作用？为什么链条里不能出现 .collect()？",
+          "a": "into_data_stream 把 hyper 的响应体变成数据帧的 Stream；StreamBody 把帧流包回符合 http_body::Body 的体；Body::new 把它装进 axum 响应。collect 会把流收成整块 Vec，流式链条就断了。"
+        },
+        {
+          "q": "头部超时与帧间超时各管哪一段？为什么帧间超时是“不活跃超时”而不是“总耗时超时”？一个持续 10 分钟的合法大文件下载，两种超时分别会不会误杀它？",
+          "a": "头部超时管“等响应头”（client.request 那一步）；帧间超时管“等下一帧数据”，每等到一帧就重置计时。10 分钟下载：头部超时只在开头等 2 秒头，头到了就不管了，不误杀；帧间超时只要每帧间隔小于 1 秒就不触发，不误杀；总超时会误杀，所以不用总超时。"
+        },
+        {
+          "q": "响应体中途出错时，为什么代理不能把状态码改成 502？客户端会看到什么？服务端应该补什么措施？",
+          "a": "状态码与响应头已经发出去了，HTTP 协议里没有“撤回”；客户端看到 200 + 一部分 body 然后连接断开（截断的响应，没有 chunked 结束帧）。服务端要在超时分支打 WARN 日志，否则排障时无迹可寻。"
+        },
+        {
+          "q": "stream.timeout() 返回的流里，Err(_) 分支（Elapsed）与 Ok(Err(err)) 分支各对应什么情况？为什么要把它们都 map 成 io::Error？",
+          "a": "Err(_) 是 tokio-stream 的 Elapsed：等一帧超过了帧间超时；Ok(Err(err)) 是上游连接本身出错（hyper::Error，如对端断开）。StreamBody 要求流的错误类型统一且能 Into<BoxError>，所以都 map 成 io::Error（超时用 ErrorKind::TimedOut，上游错误用 io::Error::other）。"
+        }
+      ],
+      "checklist": [
+        "能不查书解释：流式透传的三个动机、Body→Stream→Body 的链条、两档超时的分工与“不活跃超时”、流式中途出错为什么改不了状态码",
+        "示例在本机 cargo run 通过，五组演示正确（200 / 504 / 涓流逐帧 / 停顿截断 / 大响应逐帧），clippy 零警告、fmt 通过",
+        "能说清演示 3 里 8\\r\\nchunk-1\\n\\r\\n 的 8 是什么、演示 4 里客户端为什么只拿到第一帧",
+        "跟练 1 与跟练 2 已实测（帧间超时改小会误杀正常涓流、停顿改短能完整通过）",
+        "卡点清单已更新（into_data_stream / StreamBody / 帧间超时 / 流式与缓冲的选型）"
+      ]
     }
   ]
 }
