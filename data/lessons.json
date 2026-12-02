@@ -7575,6 +7575,183 @@
         "跟练 1 与跟练 2 已实测（帧间超时改小会误杀正常涓流、停顿改短能完整通过）",
         "卡点清单已更新（into_data_stream / StreamBody / 帧间超时 / 流式与缓冲的选型）"
       ]
+    },
+    {
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "detail": "读「核心讲解」第 1-3 节：为什么 println! 不够、三个基本概念、字段怎么记",
+              "label": "span、事件与结构化字段的概念",
+              "minutes": "15 分钟"
+            },
+            {
+              "detail": "读第 4-5 节：自动建 span、后台任务丢上下文怎么办、输出怎么控",
+              "label": "instrument 与 span 跨任务传播",
+              "minutes": "15 分钟"
+            },
+            {
+              "detail": "敲一遍可运行示例（cargo run / clippy / fmt 三项全过），看三组演示与两种输出格式，做跟练与自测题",
+              "label": "代码验证与自测",
+              "minutes": "30 分钟"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "核心讲解"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 为什么 println! 不够：网关要回答“这次请求慢在哪一步”"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 34-37 天的代理一直在打日志，但用的是“裸”的 info!：每条日志只是一行字。请求量小的时候还行，一旦并发起来，出了问题想回答“这次请求慢在哪一步”，就得靠人肉把几行日志对上——请求一多根本对不上。真正需要的是：同一请求产生的所有日志，能自动串成一条线；每条日志里的数字（状态码、耗时、请求 ID）是机器能直接查的字段，而不是藏在字符串里的字。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "对照 C/C++：服务端常用线程局部存储（thread_local，或 Java 里的 MDC）来传“当前请求 ID”——每个线程一份，日志函数顺手就能取到。但在异步运行时里这招会失效：一个 async 任务在 await 点可能被挂起、换到另一个线程上继续跑，线程局部的上下文就丢了；更糟的是线程池复用线程时，上一个请求的残留上下文还可能串到下一个请求里。tracing 的解法是：上下文不跟线程，跟 Future——span 是 Future 的一部分，任务挂到哪个线程，span 就跟到哪个线程。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 三个基本概念：事件、span、级别"
+        },
+        {
+          "kind": "paragraph",
+          "text": "事件（event）是一个时间点上发生的一件事——info!(\"请求完成\") 就是一个事件。它有级别、有消息、可以带字段。span 是一段有起止的时间——一次请求、一次上游调用、一次数据库查询都是 span。span 可以嵌套：请求 span 里面套一个上游调用 span。事件发生在哪个 span 里，就自动带上这个 span 的全部字段。级别（level）是 TRACE < DEBUG < INFO < WARN < ERROR，越往右越严重。级别是“过滤器”，不是“重要性标签”：设成 INFO，DEBUG 与 TRACE 的事件直接不产生，零开销。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "还有一个关键角色：Subscriber（订阅者）。tracing 的宏只负责“产生”事件与 span，“输出到哪、长什么样”全由 Subscriber 决定——终端人类可读格式、一行一个 JSON、写文件、发到日志系统，都是换 Subscriber 的事。"
+        },
+        {
+          "kind": "callout",
+          "text": "没有装 Subscriber 时，所有 tracing 宏都是空操作：程序照常跑，只是不输出任何日志。这是新手最常踩的坑：代码里 info! 写满了，运行却什么都看不到——先检查 init 调了没有。"
+        },
+        {
+          "kind": "heading",
+          "text": "3. 结构化字段：数字是字段，不是字符串里的字"
+        },
+        {
+          "kind": "paragraph",
+          "text": "info!(host = %host, path = %rest, status = 504, elapsed_ms = ..., \"等响应头超时\") 里的 status = 504、elapsed_ms = 2001 是字段——键值对，独立于消息字符串。fmt 输出时它们跟在消息后面；JSON 输出时它们是 JSON 对象里的键。好处是机器能直接用：日志系统可以“查所有 status=504 的请求”、“按 path 聚合平均 elapsed_ms”，不用写正则从字符串里抠数字。反面做法是 info!(\"等响应头超时，状态码 504，耗时 2001ms\")——人读着顺，机器读着全是噪音。"
+        },
+        {
+          "caption": "字段的几种写法：% 走 Display，? 走 Debug",
+          "code": "info!(status = 200, \"请求完成\");              // 字面量直接当字段值\ninfo!(elapsed_ms, \"请求完成\");                // 变量名就是字段名（简写）\ninfo!(host = %host, \"白名单拒绝\");            // %：用 Display 格式化\ninfo!(error = ?err, \"上游出错\");              // ?：用 Debug 格式化",
+          "kind": "code",
+          "lang": "rust"
+        },
+        {
+          "kind": "heading",
+          "text": "4. #[instrument]：给 async fn 自动建 span"
+        },
+        {
+          "kind": "paragraph",
+          "text": "最常用的 span 创建方式是给函数加 #[instrument]：每次调用 work_handler，tracing 自动建一个以函数名命名的 span，函数返回时 span 结束；函数体里的所有事件自动带上这个 span 的字段。skip_all 跳过把全部参数自动记成字段；fields 只记明确要的字段。request_id 在函数体里才能拿到，所以在 fields 里先声明成 tracing::field::Empty，进来后再用 Span::current().record(\"request_id\", request_id) 补上。record 只能补声明过的 Empty 字段，不能凭空加新字段。"
+        },
+        {
+          "caption": "#[instrument] 给 handler 自动建 span，子 span 用 info_span! + .instrument(...)",
+          "code": "#[instrument(skip_all, fields(method = %method, path = %uri.path(), request_id = tracing::field::Empty))]\nasync fn work_handler(method: Method, uri: Uri) -> Json<serde_json::Value> {\n    let request_id = REQUEST_ID.fetch_add(1, Ordering::SeqCst) + 1;\n    Span::current().record(\"request_id\", request_id);\n    let started = Instant::now();\n    debug!(request_id, \"开始处理请求\");\n\n    let upstream_result = async {\n        sleep(Duration::from_millis(100)).await;\n        info!(upstream = \"echo\", elapsed_ms = 100, \"上游调用完成\");\n        \"echo-ok\"\n    }\n    .instrument(info_span!(\"upstream_call\", upstream = \"echo\"))\n    .await;\n    // ……\n    info!(status = 200, elapsed_ms = started.elapsed().as_millis(), \"请求完成\");\n    Json(json!({ \"path\": \"/work\", \"request_id\": request_id, \"upstream\": upstream_result }))\n}",
+          "kind": "code",
+          "lang": "rust"
+        },
+        {
+          "kind": "paragraph",
+          "text": "span 字段是每次调用一份：演示 3 里两次 /work 的 request_id 分别是 1 和 2，两个 span 互不干扰。span 的生命周期跟着 Future 走，不是跟着线程走——同一个线程先后跑两个请求，span 不会串。子 span 的事件前面会同时出现父 span 与子 span：work_handler{...}:upstream_call{upstream=\"echo\"}:。需要 use tracing::Instrument; 才能调 .instrument()。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. span 跨任务传播：tokio::spawn 默认不继承"
+        },
+        {
+          "kind": "paragraph",
+          "text": "这是今天最容易误解的一点：tokio::spawn 里的 Future 默认不继承调用者的 span。示例里的两个后台任务就是对照组——任务 1 直接 spawn，日志行前面没有任何 span；任务 2 用 Span::current() 抓到当前 span 再 .instrument(...) 显式带上，日志就挂在这个请求的 span 下面。规则就一句话：span 跟随 Future，不跟随线程；新 spawn 的 Future 要带上下文，得显式 .instrument(span)。对照 C++：线程池里靠 thread_local 传请求 ID，任务一切换线程就丢，还可能串到别的请求上；tracing 里上下文是 Future 的一部分，换线程也不丢、不串——这是 async 日志最核心的优势。"
+        },
+        {
+          "caption": "两个后台任务的对照：只差一个 .instrument(parent)",
+          "code": "// 任务 1：直接 spawn。日志行前面没有任何 span——\n// 线上排障时，这条日志就和“这次请求”对不上了。\ntokio::spawn(async {\n    sleep(Duration::from_millis(10)).await;\n    info!(\"后台任务：写访问日志（没有父 span 上下文）\");\n});\n\n// 任务 2：Span::current() 抓到当前 span，.instrument(...) 显式带上——\n// 任务换到哪个线程跑，日志都还挂在这个请求的 span 下面。\nlet parent = Span::current();\ntokio::spawn(\n    async move {\n        sleep(Duration::from_millis(10)).await;\n        info!(\"后台任务：写访问日志（带上了父 span 上下文）\");\n    }\n    .instrument(parent),\n);",
+          "kind": "code",
+          "lang": "rust"
+        },
+        {
+          "kind": "paragraph",
+          "text": "输出控制分两层：级别由 EnvFilter 从 RUST_LOG 读规则，RUST_LOG=rust_day38=debug 让本 crate 的 DEBUG 事件也出现，RUST_LOG=warn 则只留 WARN 与 ERROR；没设 RUST_LOG 时用代码里的默认值 rust_day38=info。格式上 fmt() 默认是人类可读格式，.json() 换成一行一个 JSON，字段与 span 都变成 JSON 里的键——直接喂给 Loki、Elasticsearch 这类日志系统。"
+        },
+        {
+          "kind": "heading",
+          "text": "可运行代码示例"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面这份代码已在本机实际验证通过：cargo run（axum 0.8.9、tokio 1.54.1、tracing 0.1.44、tracing-subscriber 0.3.23）、cargo clippy --all-targets -- -D warnings、cargo fmt --check 三项全过。照抄就能跑，需要联网下载依赖（首次编译约 1 分钟）。完整代码见 Markdown 存档 day-38-tracing-span与结构化日志.md。"
+        },
+        {
+          "caption": "Cargo.toml：tracing-subscriber 要开 env-filter 与 json 两个 feature",
+          "code": "[package]\nname = \"rust-day38\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.8\"\ntokio = { version = \"1\", features = [\"full\"] }\nserde_json = \"1\"\ntracing = \"0.1\"\ntracing-subscriber = { version = \"0.3\", features = [\"env-filter\", \"json\"] }",
+          "kind": "code",
+          "lang": "toml"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo run（默认 INFO 级、人类可读格式）；RUST_LOG=rust_day38=debug cargo run 看 debug 事件出现；TRACE_JSON=1 cargo run 看 JSON 格式输出。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "预期输出关键点：启动那条日志前面没有任何 span；“上游调用完成”前面同时挂着父 span work_handler{method=GET path=/work request_id=1} 与子 span upstream_call{upstream=\"echo\"}；两个后台任务的日志行一个光秃秃、一个挂着父 span；/slow 超过 500ms 阈值打一条 WARN（elapsed_ms=602 threshold_ms=500）；第二次 /work 的 request_id 是 2；默认 INFO 级下 debug! 的“开始处理请求”看不到，RUST_LOG=rust_day38=debug 时出现；TRACE_JSON=1 时同一批日志变成一行一个 JSON，spans 数组里能看到 span 嵌套关系。"
+        },
+        {
+          "kind": "callout",
+          "text": "常见误解：tracing 宏写了就有日志——错，没装 Subscriber 时全是空操作；span 跟着线程走——错，span 跟着 Future 走，tokio::spawn 的新任务要 .instrument(span) 才带上下文；字段是拼进消息字符串里的——错，字段是独立键值对，JSON 输出里是独立的键。"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "级别过滤实测：先 RUST_LOG=rust_day38=debug cargo run，确认 DEBUG 事件出现；再 RUST_LOG=rust_day38=warn cargo run，确认 INFO 全消失、只剩 /slow 的 WARN。体会“级别是过滤器”。",
+            "JSON 输出实测：TRACE_JSON=1 cargo run，把输出里 ^{ 开头的行存下来，用 python3 逐行 json.loads 验证合法；再找一行带 spans 的，数一数嵌套了几层 span。",
+            "给第 37 天的代理加 span：把第 37 天 proxy_handler 上加 #[instrument(skip_all, fields(method = %method, path = %rest))]，再把白名单拒绝、504、502、流式中断那几处 info!/warn! 的字段补成结构化（host、status、elapsed_ms），跑起来调一次 /hello 与一次白名单外的 host，对比加 span 前后日志的可读性。",
+            "后台任务丢上下文复现：把示例里任务 2 的 .instrument(parent) 删掉重跑，确认两条后台任务日志都变成光秃秃的；再加回来，确认只有任务 2 重新挂上 span。体会“spawn 默认不继承”。"
+          ],
+          "verification": "示例 cargo run 三组演示正确、clippy 零警告、fmt 通过；跟练 1 与跟练 2 都实测过（级别过滤与 JSON 解析）；跟练 3 能说清加 span 后“同一请求”的日志怎么串起来；卡点清单已更新（span / 事件 / 结构化字段 / instrument / spawn 的上下文继承 / EnvFilter / JSON 输出）。"
+        }
+      ],
+      "checklist": [
+        "能不查书解释：事件 / span / 级别、结构化字段与拼字符串的区别、span 跟随 Future 而非线程、spawn 默认不继承上下文",
+        "示例在本机 cargo run 通过，三组演示正确（span 上下文、子 span、后台任务对照组、WARN 阈值），clippy 零警告、fmt 通过",
+        "能说清演示 1 里 debug! 的事件为什么默认看不到、演示 3 里 request_id 为什么是 2",
+        "跟练 1 与跟练 2 已实测（级别过滤、JSON 行逐行可解析）",
+        "卡点清单已更新（span / 事件 / 结构化字段 / instrument / spawn 的上下文继承 / EnvFilter / JSON 输出）"
+      ],
+      "dayNumber": 38,
+      "goal": "给反向代理装上 tracing：用 span 与结构化字段让每次请求可追踪",
+      "lessonDate": "2026-12-02",
+      "quiz": [
+        {
+          "a": "事件是一个时间点上的一件事；span 是一段有起止的时间，事件发生在哪个 span 里就带上它的字段；级别是 TRACE/DEBUG/INFO/WARN/ERROR 五档过滤器。没有 Subscriber 时所有 tracing 宏都是空操作，程序照常跑、什么都不输出。",
+          "q": "事件、span、级别三者各是什么？没有装 Subscriber 时，info! 会发生什么？"
+        },
+        {
+          "a": "skip_all 跳过把全部参数自动记成字段；fields 只记明确要的字段。request_id 在函数体里才拿到，所以先声明 Empty 占位，进来后 Span::current().record(...) 补上；record 只能补声明过的 Empty 字段。",
+          "q": "#[instrument] 里的 skip_all 与 fields 各起什么作用？为什么 request_id 要先声明成 tracing::field::Empty 再用 record 补？"
+        },
+        {
+          "a": "span 是 Future 的一部分，任务挂起、换到哪个线程执行都跟着走；C/C++ 的线程局部上下文一切换线程就丢、还可能串请求。tokio::spawn 默认不继承父 span，要 Span::current() 抓到后 .instrument(span) 显式带上。",
+          "q": "为什么说 span 跟随 Future 而不是跟随线程？tokio::spawn 的新任务默认带不带父 span？要带上该怎么做？"
+        },
+        {
+          "a": "前者是结构化字段——独立的键值对，JSON 输出里是独立的键，日志系统能直接按字段查、按字段聚合；后者是拼进字符串里的字，人能读、机器只能靠正则抠。",
+          "q": "info!(status = 200, elapsed_ms = 153, \"请求完成\") 里的 status 与 elapsed_ms，和 info!(\"请求完成，状态码 200，耗时 153ms\") 有什么本质区别？对日志系统来说哪个能用？"
+        },
+        {
+          "a": "RUST_LOG 控制级别（哪些事件产生），TRACE_JSON=1 控制格式（人类可读还是 JSON）。RUST_LOG=warn 时 /slow 的 WARN 还在（WARN 级别高于 warn 阈值），debug! 的事件不在（被滤掉了）。",
+          "q": "RUST_LOG=rust_day38=debug 与 TRACE_JSON=1 各控制什么？RUST_LOG=warn 时，/slow 的 WARN 还在不在、debug! 的事件在不在？"
+        }
+      ],
+      "summary": "span 跟随 Future 跨线程传播、事件带结构化字段、RUST_LOG 控级别、JSON 输出进日志系统",
+      "title": "tracing：span、事件与结构化日志——给代理装上可观测性",
+      "weekNumber": 6
     }
   ]
 }
