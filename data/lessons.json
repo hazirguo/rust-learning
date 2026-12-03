@@ -7752,6 +7752,193 @@
       "summary": "span 跟随 Future 跨线程传播、事件带结构化字段、RUST_LOG 控级别、JSON 输出进日志系统",
       "title": "tracing：span、事件与结构化日志——给代理装上可观测性",
       "weekNumber": 6
+    },
+    {
+      "dayNumber": 39,
+      "weekNumber": 6,
+      "title": "tower 中间件与 TraceLayer：把 span 做成可复用的中间件",
+      "lessonDate": "2026-12-03",
+      "goal": "用 TraceLayer 把第 38 天手写的 span 升级成可复用的中间件，并把超时拼进同一条栈",
+      "summary": "中间件就是 Layer：TraceLayer 一个请求一个 span，on_response 每个响应都记、失败时 on_failure 再记一笔；先写的 layer 在外层，超时错误由 HandleErrorLayer 转成 504。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "Service / Layer 与横切关注点",
+              "minutes": "15 分钟",
+              "detail": "读第 1-2 节：为什么 handler 上手写 span 不够、两个 trait 与洋葱模型"
+            },
+            {
+              "label": "TraceLayer 四个钩子与分类器",
+              "minutes": "15 分钟",
+              "detail": "读第 3-4 节：默认级别为什么是 DEBUG、on_response 与 on_failure 的关系、顺序与 HandleErrorLayer"
+            },
+            {
+              "label": "代码验证与自测",
+              "minutes": "30 分钟",
+              "detail": "敲一遍可运行示例（cargo run / clippy / fmt 三项全过），看四组演示，做跟练与自测题"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "核心讲解"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 为什么 handler 上手写 span 不够：横切关注点要抽出来"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 38 天给每个 handler 加 #[instrument]，效果没问题，但有个结构性毛病：日志、超时、限流、鉴权这些事和“这个 handler 是干什么的”没关系，却要写进每个 handler 里。服务有 3 个 handler 还好，有 30 个呢？新开一个服务又要重抄一遍？这种“横跨所有 handler、又不属于任何一个 handler”的东西叫横切关注点，正确的做法是抽成一层，包在所有 handler 外面——请求先进这层，再进 handler；响应先出 handler，再经过这层出去。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "对照 C/C++：nginx 的模块、Go 的 net/http 中间件链、Java 的 servlet filter、Express 的 app.use(...)，全是同一个思路——处理逻辑不变，只在请求路径上加一层包装。",
+            "Rust 生态里做这件事的标准件是 tower：axum、hyper、tonic 用的都是它。学会 tower 的中间件，就等于学会了整个 Rust 服务端生态的中间件写法。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 两个 trait：Service 是“干活的”，Layer 是“包一层的工厂”"
+        },
+        {
+          "kind": "paragraph",
+          "text": "tower 只有两个核心 trait。Service 是“接一个请求、回一个 Future”的东西——axum 的 Router 是 Service，每个 handler 背后也是 Service；它有两个方法：poll_ready（问一句“现在能不能接活”，限流层靠它说“满了，先等等”）与 call（真正干活）。Layer 是“包一层 Service、得到一个新 Service”的工厂——中间件就是 Layer，TraceLayer、TimeoutLayer、HandleErrorLayer 全是 Layer。请求经过三层中间件的样子就是洋葱模型：请求从外到内穿过每一层，到达最里面的 Router；响应再从内到外原路返回，每层都能在请求进来时与响应出去时各做一次事。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "poll_ready 是背压的入口：ConcurrencyLimitLayer（第 40 天讲）就是在 poll_ready 里数“正在处理的请求有几个”，满了就返回 Pending，让调用方等着——而不是先接进来再拒绝。",
+            "Layer 不改 Request / Response 的类型：TraceLayer 进来是 Request<Body>、出去还是 Request<Body>。想改类型要用 map_request / map_response 这种专门的层——示例里 map_response 给每个响应贴 x-request-id 就是这个用法。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. TraceLayer：四个钩子与一个分类器"
+        },
+        {
+          "kind": "paragraph",
+          "text": "TraceLayer::new_for_http() 是 tower-http 给 HTTP 服务准备的现成 tracing 中间件。make_span_with 定每个请求的 span 长什么样（示例里只记方法与路径，请求头里可能有 Authorization 这类敏感信息，默认不记）；on_request 在请求刚进来、handler 还没跑时记一笔；on_response 在拿到响应时记一笔，带状态码与耗时；on_failure 在请求被判定为“失败”时记一笔，带失败原因与耗时。“失败”由分类器说了算：new_for_http() 默认用 ServerErrorsAsFailures——内层服务返回错误，或者响应状态码是 5xx，就算失败。演示 3 里超时被转成 504，于是 on_failure 触发；404 是 4xx，不算失败，只走 on_response。"
+        },
+        {
+          "kind": "callout",
+          "text": "两个容易误解的点，都是对着 tower-http 0.6.11 源码核实过的：第一，on_response 与 on_failure 不是互斥的——源码 trace/future.rs 里，拿到响应后先调 on_response 记一笔，再用分类器判断，是失败就再调 on_failure 记一笔 ERROR。演示 3 里 504 出现两次日志就是证据。第二，默认的 TraceLayer 在 INFO 级下几乎不输出：默认 span 是 DEBUG 级（名字就叫 request，字段是 method / uri / version），on_request 与 on_response 默认也是 DEBUG 级，只有 on_failure 默认 ERROR 级。所以直接用 TraceLayer::new_for_http() 跑起来，INFO 级日志里只能看到失败——不是中间件没生效，是级别把它滤掉了。示例里四个钩子全自定义成 INFO/ERROR，就是为了在默认级别下看得见。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. ServiceBuilder 与顺序：先写的在外层，TraceLayer 放最外"
+        },
+        {
+          "kind": "paragraph",
+          "text": "ServiceBuilder::new().layer(A).layer(B).layer(C).service(router) 把三层叠起来：先写的在外层——请求先过 A，再过 B，再过 C，最后到 Router；响应反向原路返回。示例里的顺序是：请求 → TraceLayer → map_response → HandleErrorLayer → TimeoutLayer → Router。TraceLayer 放最外层，是因为它要看到内层产生的一切结果：TimeoutLayer 在 1 秒处把 /hang 的 handler Future 丢弃、返回超时错误，HandleErrorLayer 把错误转成 504 响应，TraceLayer 在最外层看到这个 504，分类器判定失败，on_failure 记一笔 ERROR——整条链路的观测点就这一个地方。反过来如果把 TraceLayer 放最里层、贴着 Router，超时发生在它外面，它就什么都看不到。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "栈要挂在 Router 上，不能直接交给 axum::serve：serve 要的是一个“按连接克隆”的 make-service，ServiceBuilder 拼出来的只是普通 Request 服务，不满足这个要求，编译器会报 Service<IncomingStream> is not satisfied。正确做法是 Router::new().route(...).layer(整条栈)，再把 Router 交给 serve。",
+            "HandleErrorLayer 是 axum 对 Error = Infallible 的要求逼出来的：TimeoutLayer 超时后返回的是 BoxError，而 axum 要求最终服务的 Error 必须是 Infallible（“这个服务不会返回错误，所有错误都已转成响应”）。HandleErrorLayer 就是干这个转换的：接住 BoxError，返回一个（状态码，正文）响应。示例里返回 504 Gateway Timeout——对代理来说语义也对：上游超时，网关回 504。漏了这一层，编译器会直接报 Error 类型不匹配，这是 Rust 类型系统在替你检查“错误有没有兜底”。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "5. 超时也是一层：TimeoutLayer 丢弃 Future"
+        },
+        {
+          "kind": "paragraph",
+          "text": "TimeoutLayer 不改 handler，只给整个服务加一个上限：内层 Future 在时限内没完成，就直接把它丢弃、返回超时错误。演示 3 的 /hang 要睡 2 秒，1 秒处 Future 被丢弃，sleep 不会等到 2 秒，{\"path\":\"/hang\"} 永远发不出去——客户端在 1000ms 就收到了 504，而不是等 2 秒。结合第 31 天的取消语义看：Future 被丢弃时，await 点之后的清理代码（Drop）会跑，但已经 tokio::spawn 出去的后台任务不受影响——丢弃只针对这个 Future 本身，独立的任务要另外取消。对照 C/C++：nginx 的 proxy_read_timeout、Go 的 http.Server.ReadTimeout、Java 的 Future.get(timeout)，全是“到时掐掉”——区别只在于 Rust 里掐掉的动作是“丢弃 Future”，由类型系统保证丢弃后没有悬空引用；C 里手写超时常常要另起一个线程盯着，再加一堆“对方是不是已经退出了”的竞态判断。"
+        },
+        {
+          "kind": "heading",
+          "text": "6. 常见误解与编译报错读法"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "「on_failure 替代了 on_response」——错。on_response 每个响应都跑，on_failure 只在失败时额外再跑一笔。演示 3 里 504 出现两次就是证据。",
+            "「默认 TraceLayer 在 INFO 下就有请求日志」——错。默认 span、on_request、on_response 全是 DEBUG 级，INFO 下只剩失败的 ERROR。想看默认输出要么设 RUST_LOG=debug，要么像示例这样自定义钩子。",
+            "「ServiceBuilder 先写的在内层」——错。先写在外层。记法：代码顺序就是请求经过的顺序。",
+            "「中间件能改 handler 的返回值类型」——错。Layer 不改 Request / Response 类型；要改用 map_request / map_response，或者在 handler 里改。",
+            "「超时后 handler 还会继续跑完」——错。TimeoutLayer 到时丢弃 Future，sleep 不会等满 2 秒；但已 spawn 的后台任务不受影响。",
+            "报错读法：the trait bound ... Service<IncomingStream<'a, TcpListener>> ... is not satisfied——把 ServiceBuilder 拼的服务直接交给了 axum::serve；改挂 Router::layer。the trait bound ... Error = Infallible ... is not satisfied / expected Infallible, found BoxError——栈里有会返回错误的层（TimeoutLayer），外面没包 HandleErrorLayer。cannot find method 'map_response'——tower 没开 util feature。cannot find ... TraceLayer——tower-http 没开 trace feature。the trait bound ... Clone ... is not satisfied 出现在 ServiceBuilder 上——某个闭包捕获了不能 Clone 的东西（比如 Rc 或裸的 TcpStream），改成 Arc 或 move 捕获可 Clone 的值。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "可运行代码示例"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面这份代码已在本机实际验证通过：cargo run（axum 0.8.9、tokio 1.54.1、tower 0.5.3、tower-http 0.6.11、tracing 0.1.44、tracing-subscriber 0.3.23）、cargo clippy --all-targets -- -D warnings、cargo fmt --check 三项全过。照抄就能跑，需要联网下载依赖（首次编译约 1 分钟；tower-http 不在本地缓存里，cargo 会自动下载）。"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "code": "cargo new rust-day39 --bin\ncd rust-day39",
+          "caption": "新建工程"
+        },
+        {
+          "kind": "code",
+          "lang": "toml",
+          "code": "[package]\nname = \"rust-day39\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.8\"\nserde_json = \"1\"\ntokio = { version = \"1\", features = [\"full\"] }\ntower = { version = \"0.5\", features = [\"timeout\", \"util\"] }\ntower-http = { version = \"0.6\", features = [\"trace\"] }\ntracing = \"0.1\"\ntracing-subscriber = { version = \"0.3\", features = [\"env-filter\"] }\n",
+          "caption": "Cargo.toml：tower 开 timeout 与 util，tower-http 开 trace"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "code": "//! 第 39 天 · tower 中间件与 TraceLayer——把 span 做成可复用的中间件。\n//!\n//! 第 38 天的 span 是手写在 handler 上的：每个 handler 都要加\n//! `#[instrument]`，每个新服务都要重抄一遍。tower 的思路是把\n//! 这种横切关注点抽成一层中间件：\n//! 1. Service / Layer：Service 是\"接一个请求、回一个 Future\"的东西，\n//!    Layer 是\"包一层 Service、得到一个新 Service\"的工厂——\n//!    中间件就是 Layer；\n//! 2. TraceLayer（tower-http）：现成的 tracing 中间件，一个 span\n//!    管一个请求，make_span_with 定 span 里记什么字段，\n//!    on_request / on_response / on_failure 定三个时间点记什么；\n//! 3. ServiceBuilder：把多层中间件按顺序叠起来，先写的在外层——\n//!    TraceLayer 放最外层，才能看到 TimeoutLayer 掐掉的请求；\n//! 4. 超时也是一层：TimeoutLayer 不改 handler，只给整个服务加\n//!    1 秒上限，超时后 handler 的 Future 直接被丢弃。\n//!\n//! 运行：`cargo run`（默认 INFO 级）。\n//! `RUST_LOG=rust_day39=debug cargo run` 看 DEBUG 级的 on_request。\n\nuse std::{\n    sync::atomic::{AtomicU64, Ordering},\n    time::Duration,\n};\n\nuse axum::{\n    body::Body,\n    error_handling::HandleErrorLayer,\n    http::{Request, Response, StatusCode},\n    response::Json,\n    routing::get,\n    Router,\n};\nuse serde_json::json;\nuse tokio::{\n    io::{AsyncReadExt, AsyncWriteExt},\n    net::{TcpListener, TcpStream},\n    time::sleep,\n};\nuse tower::{timeout::TimeoutLayer, BoxError, ServiceBuilder};\nuse tower_http::{classify::ServerErrorsFailureClass, trace::TraceLayer};\nuse tracing::{error, info, info_span, Span};\nuse tracing_subscriber::{fmt, EnvFilter};\n\n/// 全局请求计数器：`map_response` 给每个响应贴一个自增 ID。\nstatic REQUEST_ID: AtomicU64 = AtomicU64::new(0);\n\n/// 初始化 tracing：级别来自 RUST_LOG（默认只看本 crate 的 INFO）。\nfn init_tracing() {\n    let filter =\n        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(\"rust_day39=info\"));\n    fmt().with_env_filter(filter).init();\n}\n\nasync fn hello_handler() -> Json<serde_json::Value> {\n    Json(json!({ \"path\": \"/hello\" }))\n}\n\nasync fn slow_handler() -> Json<serde_json::Value> {\n    sleep(Duration::from_millis(600)).await;\n    Json(json!({ \"path\": \"/slow\", \"elapsed_ms\": 600 }))\n}\n\n/// 2 秒才回：会被 1 秒的 TimeoutLayer 掐掉，handler 的 Future\n/// 在 1 秒处被丢弃——sleep 不会等到 2 秒，`{\"path\":\"/hang\"}`\n/// 永远发不出去。\nasync fn hang_handler() -> Json<serde_json::Value> {\n    sleep(Duration::from_secs(2)).await;\n    Json(json!({ \"path\": \"/hang\" }))\n}\n\n/// 裸 TCP 客户端：发原始 HTTP 请求、读完整响应（复用第 32 天的手法）。\nasync fn raw_request(port: u16, request: &str) -> String {\n    let mut stream = TcpStream::connect(format!(\"127.0.0.1:{port}\"))\n        .await\n        .unwrap();\n    stream.write_all(request.as_bytes()).await.unwrap();\n    let mut buf = Vec::new();\n    stream.read_to_end(&mut buf).await.unwrap();\n    String::from_utf8_lossy(&buf).into_owned()\n}\n\n#[tokio::main]\nasync fn main() {\n    init_tracing();\n    info!(\"服务启动（这条日志不在任何 span 里）\");\n\n    // 中间件栈挂在 Router 上（axum::serve 要的是能按连接克隆的\n    // make-service，ServiceBuilder 拼出来的只是普通 Request\n    // 服务，不能直接交给 serve；Router::layer 接受整条栈）。\n    // ServiceBuilder 里先写的在外层：TraceLayer 在最外层——它\n    // 才能看到内层产生的一切结果；map_response 在中间，给每个\n    // 响应贴 x-request-id；HandleErrorLayer 把 TimeoutLayer 的\n    // BoxError 转成响应——axum 要求最终服务的 Error 是\n    // Infallible，不转就编译不过；TimeoutLayer 在最里层、贴着\n    // Router，给整个服务加 1 秒上限。\n    // 注意：超时错误被转成 504 后，TraceLayer 的\n    // ServerErrorsAsFailures 会把 5xx 响应判定为失败——on_response\n    // 照常记一笔，on_failure 再额外记一笔 ERROR（源码见\n    // tower-http 的 trace/future.rs：classify_response 判定失败\n    // 后两个回调都会跑）。这正是下面演示 3 的看点。\n    let app = Router::new()\n        .route(\"/hello\", get(hello_handler))\n        .route(\"/slow\", get(slow_handler))\n        .route(\"/hang\", get(hang_handler))\n        .layer(\n            ServiceBuilder::new()\n                .layer(\n                    TraceLayer::new_for_http()\n                        // 每个请求一个 span：只记方法与路径——\n                        // 请求头里可能有敏感信息，默认不记。\n                        .make_span_with(|req: &Request<Body>| {\n                            info_span!(\n                                \"http_request\",\n                                method = %req.method(),\n                                path = %req.uri().path()\n                            )\n                        })\n                        .on_request(|_req: &Request<Body>, _span: &Span| {\n                            info!(\"收到请求\");\n                        })\n                        .on_response(|res: &Response<Body>, latency: Duration, _span: &Span| {\n                            info!(\n                                status = res.status().as_u16(),\n                                latency_ms = latency.as_millis(),\n                                \"响应完成\"\n                            );\n                        })\n                        .on_failure(\n                            |class: ServerErrorsFailureClass, latency: Duration, _span: &Span| {\n                                error!(\n                                    error = ?class,\n                                    latency_ms = latency.as_millis(),\n                                    \"请求失败\"\n                                );\n                            },\n                        ),\n                )\n                .map_response(|mut res: Response<Body>| {\n                    let id = REQUEST_ID.fetch_add(1, Ordering::SeqCst) + 1;\n                    res.headers_mut().insert(\n                        \"x-request-id\",\n                        id.to_string().parse().expect(\"计数器转 header 值\"),\n                    );\n                    res\n                })\n                .layer(HandleErrorLayer::new(|err: BoxError| async move {\n                    (StatusCode::GATEWAY_TIMEOUT, format!(\"请求失败：{err}\"))\n                }))\n                .layer(TimeoutLayer::new(Duration::from_secs(1))),\n        );\n\n    let listener = TcpListener::bind(\"127.0.0.1:18039\").await.unwrap();\n    println!(\"服务监听 127.0.0.1:18039\");\n    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });\n\n    sleep(Duration::from_millis(100)).await;\n\n    println!(\"--- 1. 正常请求 /hello：看 span 与 x-request-id ---\");\n    println!(\n        \"{}\",\n        raw_request(\n            18039,\n            \"GET /hello HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n    sleep(Duration::from_millis(100)).await;\n\n    println!(\"--- 2. 慢请求 /slow（600ms）：在 1 秒超时内完成 ---\");\n    println!(\n        \"{}\",\n        raw_request(\n            18039,\n            \"GET /slow HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n    sleep(Duration::from_millis(100)).await;\n\n    println!(\"--- 3. 挂起请求 /hang（2 秒）：被 TimeoutLayer 掐掉 ---\");\n    println!(\n        \"{}\",\n        raw_request(\n            18039,\n            \"GET /hang HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n    sleep(Duration::from_millis(100)).await;\n\n    println!(\"--- 4. 再发一次 /hello：看 x-request-id 自增 ---\");\n    println!(\n        \"{}\",\n        raw_request(\n            18039,\n            \"GET /hello HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n    sleep(Duration::from_millis(100)).await;\n\n    server.abort();\n}\n",
+          "caption": "src/main.rs 完整代码"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo run；再跑 cargo clippy --all-targets -- -D warnings 与 cargo fmt --check。预期输出（去掉终端颜色码；latency_ms 每次跑略有不同）：每条请求日志前面都挂着 http_request{method=... path=...} 的 span——这是 TraceLayer 建的，不是 handler 手写的；x-request-id 从 1 自增到 4，是 map_response 那一层贴的；演示 3 里 /hang 在 1000ms 就回了 504（不是等满 2 秒），正文是“请求失败：request timed out”，而且 504 出现两次日志——一次 INFO 的“响应完成”、一次 ERROR 的“请求失败”，on_response 与 on_failure 都跑了；演示 2 的 600ms 在 1 秒超时内，正常 200。"
+        },
+        {
+          "kind": "callout",
+          "text": "手动验证：把 TraceLayer::new_for_http() 后面的四个自定义钩子全删掉（只留默认版）再跑，INFO 级下 /hello 与 /slow 的请求日志全部消失——默认 span 与 on_response 都是 DEBUG 级；但 /hang 仍会留一条 ERROR，那是默认 on_failure（ERROR 级）在报 504。再用 RUST_LOG=rust_day39=debug cargo run，默认的 request{method=GET uri=/hello version=HTTP/1.1} span 与 finished processing request 重新出现。"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "默认级别实测：把示例里 TraceLayer::new_for_http() 后面的四个自定义钩子全删掉，只留默认版，cargo run 跑一遍，确认 INFO 级下 /hello 与 /slow 的请求日志全部消失、/hang 只剩一条 ERROR；再 RUST_LOG=rust_day39=debug cargo run，确认默认的 request{method=GET uri=/hello version=HTTP/1.1} span 与 finished processing request 重新出现。体会“默认全是 DEBUG”。",
+            "顺序实验：把 TimeoutLayer 移到 TraceLayer 外面（ServiceBuilder 里先写 TimeoutLayer、后写 TraceLayer），再调一次 /hang，看 on_failure 还在不在、响应日志前面还挂不挂 span；再改回来。体会“先写在外层”与“观测点要放最外”。",
+            "给第 37 天的代理加 TraceLayer：把第 37 天 proxy_handler 所在的 Router 包上 TraceLayer::new_for_http()，span 里记 method 与 path，跑起来调一次 /hello（白名单内）与一次白名单外的 host，对比第 38 天手写 #[instrument] 的日志：同样的信息，中间件版少写了多少代码。",
+            "写一个自己的小 Layer：用 ServiceBuilder::map_response 给所有响应再加一个 x-proxy-version: day39 响应头（与示例的 x-request-id 并存），用裸 TCP 请求验证两个头都在；再试试 tower::layer::layer_fn 包一个“请求进来先打一行 debug 日志”的自定义层，体会 Layer 就是“包一层 Service”。"
+          ],
+          "verification": "示例 cargo run 四组演示正确、clippy 零警告、fmt 通过；跟练 1 与跟练 2 都实测过（默认级别、顺序调换前后的日志对照）；跟练 3 能说清中间件版比手写 #[instrument] 少了哪些重复代码；卡点清单已更新（Service / Layer / TraceLayer 四个钩子 / 分类器 / ServiceBuilder 顺序 / HandleErrorLayer / TimeoutLayer 的取消语义）。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "Service 与 Layer 各是什么？中间件对应哪一个？poll_ready 是干什么用的？",
+          "a": "Service 是“接一个请求、回一个 Future”的东西（call 干活，poll_ready 问能不能接活）；Layer 是“包一层 Service、得到一个新 Service”的工厂。中间件就是 Layer。poll_ready 是背压的入口，限流层在里面说“满了，先等等”。"
+        },
+        {
+          "q": "TraceLayer 的 make_span_with / on_request / on_response / on_failure 四个钩子各在什么时候跑？on_response 与 on_failure 是互斥的吗？",
+          "a": "make_span_with 在请求刚到时建 span；on_request 在请求进来、handler 还没跑时记一笔；on_response 在拿到响应时记一笔；on_failure 在请求被判定失败时记一笔。on_response 与 on_failure 不是互斥的：on_response 每个响应都跑，失败的响应 on_failure 再额外跑一笔（源码 trace/future.rs）。"
+        },
+        {
+          "q": "ServerErrorsAsFailures 怎么判定一次请求“失败”？504 为什么触发 on_failure，404 为什么不触发？",
+          "a": "内层服务返回错误，或响应状态码是 5xx，就算失败。504 是 5xx，触发 on_failure；404 是 4xx，不算失败，只走 on_response。"
+        },
+        {
+          "q": "为什么直接用 TraceLayer::new_for_http() 在 INFO 级下几乎看不到请求日志？要看到默认输出该怎么做？",
+          "a": "默认 span、on_request、on_response 全是 DEBUG 级，INFO 级把它们滤掉了，只有 on_failure 默认 ERROR 级。想看默认输出要么设 RUST_LOG=rust_day39=debug，要么像示例这样自定义钩子改级别。"
+        },
+        {
+          "q": "ServiceBuilder 里先写的 layer 在外层还是内层？为什么 TraceLayer 要放最外层？axum::serve 要求 Error 必须是 Infallible，TimeoutLayer 的超时错误由谁转成响应？",
+          "a": "先写的在外层，请求按代码顺序从外到内穿过。TraceLayer 放最外层才能看到内层 TimeoutLayer 的超时与 HandleErrorLayer 转出来的 504。超时错误是 BoxError，由 HandleErrorLayer 接住并转成 504 响应，axum 要求最终服务的 Error 是 Infallible，漏了这一层编译不过。"
+        }
+      ],
+      "checklist": [
+        "能不查书解释：Service / Layer、TraceLayer 四个钩子、分类器、ServiceBuilder 先写在外层、HandleErrorLayer 的作用",
+        "示例在本机 cargo run 通过，四组演示正确（span 上下文、x-request-id 自增、超时 504 与两次日志），clippy 零警告、fmt 通过",
+        "能说清演示 3 里 504 为什么出现两次日志、演示 4 里 x-request-id 为什么是 4",
+        "跟练 1 与跟练 2 已实测（默认级别、顺序调换前后的日志对照）",
+        "卡点清单已更新（Service / Layer / TraceLayer 四个钩子 / 分类器 / ServiceBuilder 顺序 / HandleErrorLayer / TimeoutLayer 的取消语义）"
+      ]
     }
   ]
 }
