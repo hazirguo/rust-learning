@@ -7939,6 +7939,237 @@
         "跟练 1 与跟练 2 已实测（默认级别、顺序调换前后的日志对照）",
         "卡点清单已更新（Service / Layer / TraceLayer 四个钩子 / 分类器 / ServiceBuilder 顺序 / HandleErrorLayer / TimeoutLayer 的取消语义）"
       ]
+    },
+    {
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "detail": "读「核心讲解」第 1 节：三种死法、nginx / Go / 信号量对照",
+              "label": "背压是什么，代理为什么需要它",
+              "minutes": "15 分钟"
+            },
+            {
+              "detail": "读第 2-3 节：许可的借与还、poll_ready 里的排队、per-service 与全局的区别",
+              "label": "Semaphore 与两层限流",
+              "minutes": "15 分钟"
+            },
+            {
+              "detail": "读第 4-5 节：send().await 会等、排队不计入超时、LoadShed 兜底",
+              "label": "有界 channel 与叠放顺序",
+              "minutes": "10 分钟"
+            },
+            {
+              "detail": "敲一遍可运行示例（cargo run / clippy / fmt 三项全过），看四组演示，做跟练与自测题",
+              "label": "代码验证与自测",
+              "minutes": "20 分钟"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "核心讲解"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 背压：生产比消费快时，只有四种结局"
+        },
+        {
+          "kind": "paragraph",
+          "text": "场景：你的代理平时每秒 20 个请求，某天上游突发 1000 并发，每个请求要 500ms 才能从后端拿回响应。不加控制，服务有三种死法：无限接——每个请求一个任务加一份缓冲，内存跟着并发数线性涨，涨到 OOM 被系统杀掉；无限排队——请求在队列里等几十秒，客户端 5 秒就超时走了，排队等于白排，还占着内存；直接拒绝——满了就回 503，可用，但粗暴，突发里其实很多请求只要多等 200ms 就能处理完。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "背压（backpressure）是第四种做法：让上游等一等，消费跟上来了再放行。今天的三种机制对应三种“等”：Semaphore 与限流层让“想进来的请求”在 poll_ready 里排队等；有界 channel 让“想发任务的生产者”在 send().await 时挂起等；超时让“等太久的”放弃（第 31 天讲过）。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "对照 C/C++：nginx 的 worker_connections 满了新连接进不来；Go 的带缓冲 channel，满了发送方阻塞；POSIX 信号量 sem_wait / sem_post 就是“数着许可放行”；Java 的 ThreadPoolExecutor 配有界队列加拒绝策略。Rust 的特别之处有两点：等的过程不占线程（await 挂起，线程去干别的活）；许可的归还由 Drop 保证（RAII，第 2 节）。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "对位网关：第 34 天代理的白名单是“谁能进”，今天的限流是“同时能进几个”。SPACE 出站网关面对突发流量也要限流，不然一个租户的突发会拖垮整条网关——限流不是“优化”，是网关的生存机制。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. tokio::sync::Semaphore：数“同时在干活的有几个”"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Semaphore::new(n) 建 n 个许可；acquire().await 拿一个，满了就在这里挂起等（不占线程）；返回的 SemaphorePermit 是 RAII 凭证：持有期间算一个在干活，drop 时自动还回去。演示 1 里 Semaphore(2)、5 个任务各睡 200ms，输出是三批：两批在 t=0ms 拿到许可、两批在 t≈200ms、一批在 t≈400ms，全部在 t≈600ms 做完——同时最多 2 个在跑。"
+        },
+        {
+          "items": [
+            "acquire() 与 acquire_owned()：acquire() 借 &self，返回的 permit 借用这个 semaphore，不能把它 move 进一个比 semaphore 活得久的 spawn 任务；acquire_owned() 拿 Arc<Semaphore> 调用，返回的 OwnedSemaphorePermit 拥有所有权，可以 move。示例里用 Arc 克隆加 acquire() 也行——Arc 保证 semaphore 活得够久。",
+            "公平性：tokio 的 Semaphore 是公平的——按 acquire 的先后顺序发许可，后来者不会插队。演示 1 里拿到许可的顺序就是各任务实际调 acquire 的顺序——tokio::spawn 的调度顺序不保证，公平指的是“先调先拿”，不是“先 spawn 先拿”。",
+            "拿许可的范围要尽量小：一个任务拿了许可后 await 一个很久的操作，许可就被长时间占用，后面的全堵住。只把真正需要限流的那段包在许可里。",
+            "最常见的坑：acquire 后不把 permit 存下来——sem.acquire().await.unwrap(); 写完不绑定变量，permit 是临时值，语句结束就 drop，许可立刻还回去，限流等于没加。编译器不会报错，服务照常跑，只是限流悄悄失效。示例里 let permit = ...; ...; drop(permit); 把借与还都显式写清。available_permits() 可以看还剩几个许可，调限流值时用它验证。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "heading",
+          "text": "3. ConcurrencyLimitLayer 与 GlobalConcurrencyLimitLayer：限流层有两个，别用错"
+        },
+        {
+          "kind": "paragraph",
+          "text": "tower 的 ConcurrencyLimit 就是把 Semaphore 包成一层中间件：poll_ready 里拿许可（tower 0.5.3 limit/concurrency/service.rs：self.permit = ready!(self.semaphore.poll_acquire(cx))），拿到才调 inner.call；拿不到就返回 Pending，调用方（hyper）等着——请求排队，不丢。这是第 39 天说的“poll_ready 是背压的入口”的实际例子。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "但有两个层，别用错——对着 tower 0.5.3 源码核实过（limit/concurrency/layer.rs）：ConcurrencyLimitLayer::new(max) 每次 layer() 都新建一个 Semaphore——它是 per-service 的限流，限的是“这一个服务实例”的并发；GlobalConcurrencyLimitLayer::new(max) 把信号量包在 Arc 里，layer() 与 clone() 都共享同一个——它是全局限流。文档原话：“Unlike ConcurrencyLimitLayer, which enforces a per-service concurrency limit, this layer accepts an owned semaphore (Arc<Semaphore>) which can be shared across multiple services.”"
+        },
+        {
+          "kind": "callout",
+          "text": "为什么这个区别在 axum 里会咬人：axum::serve 给每个连接克隆一份服务（Router::layer 要求 layer 的 Service 是 Clone 的），ConcurrencyLimitLayer 的每个克隆各拿一个全新的信号量——每个连接独自限流 2，但每连接只有 1 个请求，等于不限。演示 3a 就是证据：5 个并发请求全在约 502ms 内回，限流完全没生效。演示 3b 换成 GlobalConcurrencyLimitLayer::new(2)，5 个请求立刻分三批：2 个约 502ms、2 个约 1004ms、1 个约 1506ms。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "选型规则：单服务实例内限流（比如一个后台任务池）用 ConcurrencyLimitLayer；跨连接、跨克隆的全局限流用 GlobalConcurrencyLimitLayer；想在多个 Router 或服务之间共享同一个上限，用 GlobalConcurrencyLimitLayer::with_semaphore 传同一个 Arc<Semaphore>。对照 Go 与 Java：golang.org/x/sync/semaphore 与 Java 的 Semaphore 都是显式共享的对象——Rust 的 tower 把“共享”做成了另一个类型，不读文档很容易踩坑。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 有界 mpsc channel：让生产者按消费速度发"
+        },
+        {
+          "kind": "paragraph",
+          "text": "mpsc::channel(n) 建一个缓冲 n 个的有界 channel；send().await 在队列满时挂起等——生产者被消费速度卡住，这就是 channel 自带的背压。演示 2：channel(2)，消费者每件处理 300ms，生产者连发 5 个；发送耗时是 0、0、0、300、300ms（各从本次发送开始计：第 4 个等到 t≈300ms、第 5 个等到 t≈600ms 才发出去），消费日志 t=0/300/600/900/1200ms——生产速度被压到了和消费速度一致。"
+        },
+        {
+          "items": [
+            "try_send：满了立刻返回 Err(TrySendError::Full)，不等待——适合“不想等、宁可丢或记一笔”的场景。",
+            "send_timeout：等一段时间再放弃，介于两者之间。",
+            "mpsc::unbounded_channel：send 永远立即成功（只在接收端关闭时报错）——积压只涨内存，没有任何机制提醒生产者慢一点。网关里收请求、攒任务千万别用无界。",
+            "容量怎么定：容量 × 单件大小 ≈ 内存上限；容量越大，突发吸收能力越强，但排队延迟越长——队列越长，平均等待越久。代理里可以把“接收请求”与“处理请求”解耦：接收端只管往有界 channel 里放，worker 池按固定并发消费——第 41 天项目实操会用到这个结构。",
+            "对照 C/C++：Go 的 make(chan T, n) 满了发送阻塞，一模一样；C 里手写生产者-消费者队列要自己配条件变量加“满时 wait”，Rust 的 send().await 就是这套的标准件。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 叠放顺序：排队等待不计入超时，满了要兜底"
+        },
+        {
+          "kind": "paragraph",
+          "text": "把限流拼进第 39 天的中间件栈：ServiceBuilder 先写在外层，推荐顺序是 TraceLayer（最外，看全程）→ HandleErrorLayer → TimeoutLayer → GlobalConcurrencyLimitLayer → Router。但有一个反直觉的事实，对着 tower 0.5.3 源码核实过：ConcurrencyLimit 的许可是在 poll_ready 里拿的（service.rs 第 64 行起）；Timeout 的计时器是在 call 里才创建的（timeout/mod.rs 第 64 行起：let sleep = tokio::time::sleep(self.timeout);）。"
+        },
+        {
+          "kind": "callout",
+          "text": "poll_ready 跑在 call 之前，所以排队等待不计入 TimeoutLayer 的超时——无论两层怎么叠放。一个请求排队 10 秒、处理 0.5 秒，TimeoutLayer 只看到 0.5 秒，不会掐掉它。光靠超时管不住总耗时。还有一个连带后果：第 39 天的 TraceLayer span 是在 call 时建的，poll_ready 的等待发生在 span 建好之前——排队时间在日志的 latency 里是“隐形”的，latency_ms 只含处理时间。"
+        },
+        {
+          "items": [
+            "LoadShedLayer（tower 开 load-shed feature）：poll_ready 恒报 Ready，内层没准备好时 call 直接返回 Overloaded 错误（“service overloaded”），不排队——配 HandleErrorLayer 转成 503，就是“满了就拒绝”的兜底。排队与拒绝的区别：排队保成功率、牺牲延迟；拒绝保延迟、牺牲成功率。网关对突发流量通常两者结合：小限流排队吸收毛刺，满了就 503。",
+            "限流值按后端真实能力设保守：排队长度 ≈（到达速率 − 处理速率）× 时间，处理能力 2 并发 × 500ms 时，限流值 2 意味着每秒最多处理 4 个请求，超过的注定越排越长。",
+            "监控排队：available_permits() 与 channel 长度是调限流值时的仪表盘——第 41 天项目实操会把这两处接进 tracing。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "heading",
+          "text": "6. 常见误解与编译报错读法"
+        },
+        {
+          "items": [
+            "「Semaphore 限制的是任务数」——错。限制的是同时持有的许可数；一个任务可以拿多个许可，也可以一个不拿。",
+            "「permit 拿完不用管」——错。permit 被 drop 才释放；提前 drop 提前放行，不绑定变量则语句结束立刻释放，限流悄悄失效。",
+            "「ConcurrencyLimitLayer 丢请求」——错。它在 poll_ready 里等，不丢；想丢用 LoadShedLayer 或 RateLimitLayer。",
+            "「ConcurrencyLimitLayer 与 GlobalConcurrencyLimitLayer 差不多」——错。前者每个服务实例一个信号量，axum 每连接克隆一份服务，跨连接不限流；后者用 Arc 共享，才是全局限流。演示 3a 与 3b 就是对照实验。",
+            "「有界 channel 满了 send 会报错」——错。send().await 会等；只有接收端全关了才报错；想不等用 try_send。",
+            "「无界 channel 更快」——错。背压没了，积压只涨内存，爆掉只是时间问题。",
+            "「超时能管住排队」——错。排队在 poll_ready，超时从 call 才开始计时；总耗时要靠 LoadShed 或保守的限流值来管。",
+            "报错读法：cannot find ... ConcurrencyLimitLayer / GlobalConcurrencyLimitLayer——tower 没开 limit feature。cannot find ... LoadShedLayer——tower 没开 load-shed feature。the trait bound ... Clone ... is not satisfied 出现在 Router::layer 上——某个 layer 的 Service 不是 Clone 的，改成 Arc 共享。acquire() ... borrowed value does not live long enough——acquire() 借来的 permit 要 move 进 spawn 的任务，改用 Arc<Semaphore> 加 acquire_owned()。send error ... channel closed——接收端已 drop，生产者还在发。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "heading",
+          "text": "可运行代码示例"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面这份代码已在本机实际验证通过：cargo run（axum 0.8.9、tokio 1.54.1、tower 0.5.3）、cargo clippy --all-targets -- -D warnings、cargo fmt --check 三项全过。照抄就能跑，需要联网下载依赖（首次编译约 40 秒）。"
+        },
+        {
+          "caption": "新建工程并换 Cargo.toml（注意 tower 要开 limit feature）",
+          "code": "cargo new rust-day40 --bin\ncd rust-day40",
+          "kind": "code",
+          "lang": "bash"
+        },
+        {
+          "caption": "Cargo.toml",
+          "code": "[package]\nname = \"rust-day40\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.8\"\nserde_json = \"1\"\ntokio = { version = \"1\", features = [\"full\"] }\ntower = { version = \"0.5\", features = [\"limit\"] }",
+          "kind": "code",
+          "lang": "bash"
+        },
+        {
+          "caption": "src/main.rs 完整代码",
+          "code": "//! 第 40 天 · 背压与限流——Semaphore、ConcurrencyLimitLayer 与 channel。\n//!\n//! 生产比消费快时，服务有三种死法：无限接（内存爆掉）、无限排队\n//! （延迟爆掉）、直接拒绝（客户端看到 503）。背压是第四种做法——\n//! 让上游等一等，消费跟上来了再放行：\n//! 1. tokio::sync::Semaphore：数\"同时在干活的有几个\"，\n//!    acquire() 拿许可、permit 被 drop 时自动还许可；\n//! 2. tower 的 ConcurrencyLimitLayer：把 Semaphore 包成一层中间件，\n//!    在 poll_ready 里等许可——请求排队，不丢；\n//! 3. 有界 mpsc channel：send().await 在队列满时等着，\n//!    生产者天然被消费速度卡住；无界 channel 没有这道闸。\n//!\n//! 运行：`cargo run`。\n\nuse std::{\n    sync::Arc,\n    time::{Duration, Instant},\n};\n\nuse axum::{response::Json, routing::get, Router};\nuse serde_json::json;\nuse tokio::{\n    io::{AsyncReadExt, AsyncWriteExt},\n    net::{TcpListener, TcpStream},\n    sync::{mpsc, Semaphore},\n    time::sleep,\n};\nuse tower::limit::{ConcurrencyLimitLayer, GlobalConcurrencyLimitLayer};\n\n/// 演示 1：Semaphore(2)，5 个任务各睡 200ms——同时最多 2 个在跑。\nasync fn semaphore_demo() {\n    println!(\"--- 演示 1：Semaphore(2)，5 个任务各睡 200ms ---\");\n    let sem = Arc::new(Semaphore::new(2));\n    let start = Instant::now();\n    let mut handles = Vec::new();\n    for i in 0..5u32 {\n        let sem = sem.clone();\n        handles.push(tokio::spawn(async move {\n            // 拿许可：满了就在这里等着，不占线程。\n            let permit = sem.acquire().await.unwrap();\n            println!(\"任务 {i} 拿到许可（t={}ms）\", start.elapsed().as_millis());\n            sleep(Duration::from_millis(200)).await;\n            println!(\n                \"任务 {i} 完成，释放许可（t={}ms）\",\n                start.elapsed().as_millis()\n            );\n            // permit 在这里 drop，许可自动还回去。\n            drop(permit);\n        }));\n    }\n    for h in handles {\n        h.await.unwrap();\n    }\n}\n\n/// 演示 2：有界 channel(2)，生产者发 5 个、消费者每件处理 300ms。\n/// 前 2 个进缓冲立刻成功；第 3 个等消费者取走第 1 个；第 4 个等取走\n/// 第 2 个；第 5 个等取走第 3 个——每次发送耗时 0、0、0、300、300ms\n/// （各从本次发送开始计；第 5 个是在 t≈600ms 才发出去的）。\nasync fn channel_demo() {\n    println!(\"--- 演示 2：有界 channel(2)，生产者发 5 个、消费者每件处理 300ms ---\");\n    let (tx, mut rx) = mpsc::channel::<u32>(2);\n    let start = Instant::now();\n    let consumer = tokio::spawn(async move {\n        while let Some(item) = rx.recv().await {\n            println!(\"  消费 item {item}（t={}ms）\", start.elapsed().as_millis());\n            sleep(Duration::from_millis(300)).await;\n        }\n        println!(\"  消费者：通道关闭，退出\");\n    });\n    for item in 1..=5u32 {\n        let t0 = Instant::now();\n        tx.send(item).await.unwrap();\n        println!(\"发送 item {item} 完成，耗时 {}ms\", t0.elapsed().as_millis());\n    }\n    drop(tx);\n    consumer.await.unwrap();\n}\n\nasync fn slow_handler() -> Json<serde_json::Value> {\n    sleep(Duration::from_millis(500)).await;\n    Json(json!({ \"path\": \"/slow\", \"elapsed_ms\": 500 }))\n}\n\n/// 裸 TCP 客户端：发原始 HTTP 请求、读完整响应（复用第 32 天的手法）。\nasync fn raw_request(port: u16, request: &str) -> String {\n    let mut stream = TcpStream::connect(format!(\"127.0.0.1:{port}\"))\n        .await\n        .unwrap();\n    stream.write_all(request.as_bytes()).await.unwrap();\n    let mut buf = Vec::new();\n    stream.read_to_end(&mut buf).await.unwrap();\n    String::from_utf8_lossy(&buf).into_owned()\n}\n\n/// 演示 3：axum 服务挂限流层，5 个并发请求打 /slow（每个 500ms）。\n/// 3a 用 ConcurrencyLimitLayer(2)：5 个请求全在约 500ms 内回——\n/// 没限住！因为它是\"每个服务实例一个信号量\"，而 axum 给每个连接\n/// 克隆一份服务，每个连接各拿一个全新的信号量（tower 0.5.3\n/// layer.rs 原文：\"Unlike ConcurrencyLimitLayer, which enforces a\n/// per-service concurrency limit...\"）。\n/// 3b 用 GlobalConcurrencyLimitLayer::new(2)：信号量包在 Arc 里共享，\n/// 5 个请求分三批回：2 个约 500ms、2 个约 1000ms、1 个约 1500ms。\nasync fn server_demo() {\n    println!(\"--- 演示 3a：ConcurrencyLimitLayer(2)，5 个并发请求打 /slow ---\");\n    run_server_demo(ConcurrencyLimitLayer::new(2), 18040).await;\n    println!(\"--- 演示 3b：GlobalConcurrencyLimitLayer(2)，同样 5 个并发请求 ---\");\n    run_server_demo(GlobalConcurrencyLimitLayer::new(2), 18041).await;\n}\n\nasync fn run_server_demo<L>(layer: L, port: u16)\nwhere\n    L: tower::Layer<axum::routing::Route> + Clone + Send + Sync + 'static,\n    L::Service: tower::Service<\n            axum::http::Request<axum::body::Body>,\n            Response = axum::response::Response,\n            Error = std::convert::Infallible,\n        > + Clone\n        + Send\n        + Sync\n        + 'static,\n    <L::Service as tower::Service<axum::http::Request<axum::body::Body>>>::Future: Send + 'static,\n{\n    let app = Router::new().route(\"/slow\", get(slow_handler)).layer(layer);\n    let listener = TcpListener::bind(format!(\"127.0.0.1:{port}\"))\n        .await\n        .unwrap();\n    println!(\"服务监听 127.0.0.1:{port}（/slow 限流 2 并发）\");\n    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });\n    sleep(Duration::from_millis(100)).await;\n\n    let mut handles = Vec::new();\n    for i in 0..5u32 {\n        handles.push(tokio::spawn(async move {\n            let t0 = Instant::now();\n            let resp = raw_request(\n                port,\n                \"GET /slow HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\",\n            )\n            .await;\n            (\n                i,\n                t0.elapsed(),\n                resp.lines().next().unwrap_or(\"\").to_string(),\n            )\n        }));\n    }\n    for h in handles {\n        let (i, elapsed, status) = h.await.unwrap();\n        println!(\"请求 {i} 耗时 {}ms，{status}\", elapsed.as_millis());\n    }\n\n    server.abort();\n}\n\n#[tokio::main]\nasync fn main() {\n    semaphore_demo().await;\n    channel_demo().await;\n    server_demo().await;\n}",
+          "kind": "code",
+          "lang": "rust"
+        },
+        {
+          "caption": "运行方法",
+          "code": "cargo run\ncargo clippy --all-targets -- -D warnings\ncargo fmt --check",
+          "kind": "code",
+          "lang": "bash"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本机实测 cargo run 输出（每次跑任务拿到许可的顺序略有不同，关键看分批的时间结构）：演示 1 里 5 个任务分三批完成（0ms、约 200ms、约 400ms 各启动一批），同时最多 2 个在跑；演示 2 里发送 item 4 与 item 5 各等了约 300ms，消费日志 t=0/300/600/900/1200ms——生产速度被压到了和消费速度一致；演示 3a 里 5 个请求全在约 500ms 内回，ConcurrencyLimitLayer 没限住跨连接的请求；演示 3b 里同样 5 个请求分三批（2 个约 500ms、2 个约 1000ms、1 个约 1500ms），GlobalConcurrencyLimitLayer 的共享信号量起了作用。"
+        },
+        {
+          "kind": "callout",
+          "text": "手动验证：把演示 1 的 Semaphore::new(2) 改成 new(1)，5 个任务会串行、总耗时约 1000ms；改成 new(5)，5 个任务全在 t=0ms 拿到许可、约 200ms 同时完成。再把演示 3b 的限流值改成 1，总耗时约 2500ms（5 批 × 500ms）；改成 5，5 个请求全在约 500ms 内回。"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "许可数实验：把演示 1 的 Semaphore::new(2) 分别改成 new(1) 与 new(5)，各跑一遍，记录 5 个任务的总耗时（约 1000ms 串行 vs 约 200ms 全并发），体会“许可数就是并发上限”。",
+            "给第 39 天的服务加限流：把第 39 天 Router 上的中间件栈里加一层 GlobalConcurrencyLimitLayer::new(2)，同时发 5 个 /slow（600ms）请求，记录分批耗时；再换成 ConcurrencyLimitLayer::new(2) 跑同一组，看限流是不是失效了——对照演示 3a 与 3b。",
+            "无界 channel 对照：把演示 2 的 mpsc::channel(2) 改成 mpsc::unbounded_channel()，看发送耗时是不是全变成约 0ms；再算一算：如果生产者每 100ms 发一个、消费者每件处理 300ms，跑 1 分钟会积压多少个、占多少内存（假设每个消息 1KB）。",
+            "限流值估算：把演示 3b 的限流值分别改成 1 与 5，记录 5 个请求的分批耗时，验证“总耗时 ≈ ceil(5 / 限流值) × 500ms”这个估算。",
+            "（可选）排队与拒绝的对照：给演示 3b 的栈外再包一层 LoadShedLayer（tower 开 load-shed feature，HandleErrorLayer 把 Overloaded 错误转成 503），同时发 5 个 /slow，看多余的请求是不是立刻失败而不是排队——体会“排队保成功率、拒绝保延迟”的区别。"
+          ],
+          "verification": "示例 cargo run 四组演示正确、clippy 零警告、fmt 通过；跟练 1 与跟练 2 都实测过（许可数改动前后的总耗时、两层限流的对照）；跟练 4 能说清总耗时的估算公式；卡点清单已更新（背压 / Semaphore 许可的借与还 / 两层限流的区别 / 有界 channel / 排队不计入超时 / LoadShed 兜底）。"
+        }
+      ],
+      "checklist": [
+        "能不查书解释：背压、Semaphore 许可的借与还、两层限流的区别、有界 channel 的背压、排队不计入超时",
+        "示例在本机 cargo run 通过，四组演示正确（Semaphore 最多 2 并发、channel 满时发送阻塞、ConcurrencyLimitLayer 跨连接不限流、GlobalConcurrencyLimitLayer 分三批完成），clippy 零警告、fmt 通过",
+        "能说清演示 3a 里 5 个请求为什么全在约 500ms 内回、演示 3b 里为什么分 500/1000/1500ms 三批",
+        "跟练 1 与跟练 2 已实测（许可数改动、两层限流的对照）",
+        "卡点清单已更新（背压 / Semaphore / 两层限流 / 有界 channel / 排队不计入超时 / LoadShed 兜底）"
+      ],
+      "dayNumber": 40,
+      "goal": "理解背压：用 Semaphore 与 ConcurrencyLimitLayer 给服务加并发上限，用有界 channel 让生产者等消费者，不再让突发流量把代理打爆。",
+      "lessonDate": "2026-12-04",
+      "quiz": [
+        {
+          "a": "背压是让上游等一等、消费跟上来了再放行。没有背压时，突发流量会：无限接导致内存爆掉、无限排队导致延迟爆掉（客户端早已超时）、直接拒绝则粗暴地丢掉本可处理的请求。",
+          "q": "什么是背压？服务没有背压时，突发流量会从哪三个方向打爆它？"
+        },
+        {
+          "a": "许可在 SemaphorePermit 被 drop 时释放。acquire() 借 &self，permit 借用 semaphore，不能 move 进活得更久的任务；acquire_owned() 拿 Arc<Semaphore> 调用，返回拥有所有权的 OwnedSemaphorePermit，可以 move。acquire 后不绑定变量，permit 在语句结束时立刻 drop，许可马上还回去，限流悄悄失效。",
+          "q": "Semaphore 的许可什么时候释放？acquire() 与 acquire_owned() 的区别是什么？acquire 后不绑定 permit 变量会发生什么？"
+        },
+        {
+          "a": "让请求排队，不丢；在 poll_ready 里等许可。ConcurrencyLimitLayer 是 per-service 的——每次 layer() 新建一个信号量，而 axum 每连接克隆一份服务，每连接各拿一个全新的信号量，跨连接不限流；该换成 GlobalConcurrencyLimitLayer（信号量包在 Arc 里共享）。",
+          "q": "ConcurrencyLimitLayer 是丢请求还是让请求排队？它在哪个方法里等许可？为什么它在 axum 里限不住跨连接的请求，该换成哪个层？"
+        },
+        {
+          "a": "有界 channel 满了，send().await 挂起等到有空位；try_send 满了立刻返回 Err(TrySendError::Full)，不等待；无界 channel 的 send 永远立即成功，积压只涨内存，没有任何机制提醒生产者慢一点。",
+          "q": "有界 channel 满了，send().await 会怎么样？try_send 与无界 channel 各有什么行为与风险？"
+        },
+        {
+          "a": "不计入。限流的许可在 poll_ready 里拿，Timeout 的计时器在 call 里才创建，poll_ready 跑在 call 之前——无论两层怎么叠放，排队都不在超时计时内。想限制总耗时：用 LoadShedLayer 在满时直接返回 Overloaded 错误（配 HandleErrorLayer 转成 503），或把限流值按后端真实能力设保守，并监控排队长度。",
+          "q": "TimeoutLayer 与限流层叠放时，排队等待计入超时吗？为什么？想限制“总耗时”（含排队）该怎么办？"
+        }
+      ],
+      "summary": "背压就是让上游等下游：Semaphore 管并发数、GlobalConcurrencyLimitLayer 管进服务的请求数、有界 channel 管排队的任务数；注意 ConcurrencyLimitLayer 在 axum 里限不住跨连接的请求，排队等待也不计入超时。",
+      "title": "背压与限流：Semaphore、ConcurrencyLimitLayer 与 channel",
+      "weekNumber": 6
     }
   ]
 }
