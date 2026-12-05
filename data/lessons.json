@@ -8170,6 +8170,186 @@
       "summary": "背压就是让上游等下游：Semaphore 管并发数、GlobalConcurrencyLimitLayer 管进服务的请求数、有界 channel 管排队的任务数；注意 ConcurrencyLimitLayer 在 axum 里限不住跨连接的请求，排队等待也不计入超时。",
       "title": "背压与限流：Semaphore、ConcurrencyLimitLayer 与 channel",
       "weekNumber": 6
+    },
+    {
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "detail": "读第 1-2 节：五层分工、顺序错位的两个反例、poll_ready 短路",
+              "label": "中间件栈顺序与 LoadShed 机制",
+              "minutes": "15 分钟"
+            },
+            {
+              "detail": "读第 3-4 节：关停等的是什么、RAII 计数器与流式下的局限",
+              "label": "优雅关停与健康检查",
+              "minutes": "10 分钟"
+            },
+            {
+              "detail": "敲一遍可运行示例（cargo run / clippy / fmt 三项全过），看六组演示，做跟练与自测题",
+              "label": "代码验证与自测",
+              "minutes": "35 分钟"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 收官的意思：从“零件”到“服务”"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 34 天到今天，项目 3 是一块一块拼起来的：第 34 天白名单与转发、第 36 天 TOML 配置、第 37 天流式透传与两档超时、第 38 天 tracing、第 39 天 TraceLayer、第 40 天全局限流，今天补最后三块——中间件栈、优雅关停、健康检查。“收官”不是“再加一个功能”，而是回答三个问题：零件拼在一起时顺序对不对、服务怎么停才不丢请求、线上怎么知道它还活着。这三件事不解决，代理只能算“能跑的演示”，不算“能用的服务”。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "第 34 天：白名单、转发、头部超时——准入策略：谁能进",
+            "第 36 天：TOML 配置文件——行为可调，不用改代码改配置",
+            "第 37 天：流式透传、帧间超时——内存恒定、首字节快",
+            "第 38 天：tracing 的 span 与事件——每条请求有日志",
+            "第 39 天：TraceLayer 中间件——span 做成可复用的层",
+            "第 40 天：全局限流、有界 channel——突发流量不打爆服务",
+            "第 41 天：中间件栈、过载保护、优雅关停、健康检查——拼成服务"
+          ]
+        },
+        {
+          "kind": "paragraph",
+          "text": "对位网关：SPACE 出站网关的结构与今天的代理一一对应——白名单是准入策略、超时是上游保护、流式是内存恒定、限流加过载是租户隔离、tracing 是可观测性、健康检查是探活、优雅关停是“发布新版本时不丢在飞请求”。第 5-6 周的验收（能解释 async 与多线程的区别、能处理任务取消时的资源释放）到今天也收口了：取消时的资源释放就是第 31 天的超时取消、第 40 天的 permit 归还（Drop）、今天的关停 drain——同一件事的三种形态。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 中间件栈：五层，各管一段，顺序不能错"
+        },
+        {
+          "kind": "paragraph",
+          "text": "今天的栈从外到内是：TraceLayer（看全程，给每个请求建 span）→ HandleErrorLayer（把 BoxError 翻译成 504 / 503 / 500）→ TimeoutLayer（总超时 5 秒，从 call 开始计时）→ LoadShedLayer（满了立刻拒绝，不排队）→ GlobalConcurrencyLimitLayer（全局并发上限 2）→ Router（handler：白名单、转发、两档超时、流式透传）。ServiceBuilder 里先写的层在最外层——每调一次 .layer()，新层都包在已有的层里面，所以代码里的书写顺序就是“从外到内”的顺序。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "LoadShed 与限流层对调，503 消失：如果限流层在外，hyper 先调限流的 poll_ready，拿不到许可就返回 Pending、调用方等着——LoadShed 的 call 根本没机会跑，满了就只剩排队，503 再也不会出现。跟练 3 会让你亲手验证这一点。",
+            "HandleErrorLayer 放到 Timeout / LoadShed 里面，编译失败：超时与过载的错误是在这两层里产生的（Elapsed 与 Overloaded，装进 BoxError）；HandleError 在里面就够不着它们。更直接的后果是：没有 HandleErrorLayer，栈的错误类型是 BoxError，而 axum::serve 要求服务的错误类型是 Infallible——编译直接失败。",
+            "TraceLayer 的位置相对自由，但放最外才能看到全程：放最外，它的 span 覆盖 HandleError 翻译后的状态码与总耗时；放最内（贴着 Router），就只能看到 handler 这一段，排队与超时都看不见。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. LoadShed 是怎么“立刻拒绝”的：poll_ready 的短路"
+        },
+        {
+          "kind": "paragraph",
+          "text": "tower 的调用约定是：调用方（这里是 hyper）先调 poll_ready，拿到 Ready 才调 call。ConcurrencyLimit 的 poll_ready 拿不到许可就返回 Pending，hyper 就会等着——这就是排队。LoadShed 的 poll_ready 恒返回 Ready，根本不问内层：hyper 以为“可以发了”，立刻调 call；LoadShed 在 call 里用一个空 waker（noop waker）当场再查一次内层的 readiness——有许可就把请求转发给内层，没有许可就立刻返回 Overloaded 错误。hyper 不用等，客户端立刻拿到 503。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "所以 LoadShed 的本质是“替调用方先问一句”：它问的对象就是被它包住的限流层——这也是它必须包在限流层外面的原因。证据就是演示 3：5 个并发请求里 3 个 503 只花了 0-11ms，而 2 个 200 花了 503-509ms——被拒绝的请求根本没进排队。空 waker 是故意的：LoadShed 不打算等，许可什么时候释放它根本不关心。两层叠放的效果是“满了立刻 503”，排队被截断了；想要“排一会儿、实在排不上再拒绝”，得用带超时的队列或 Buffer 层，不是简单叠加能得到的。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 优雅关停：等在飞的请求做完再退出"
+        },
+        {
+          "kind": "paragraph",
+          "text": "关停只有三行：oneshot channel 做开关，axum::serve(...).with_graceful_shutdown(...) 等信号。信号一到，服务做两件事：停止接受新连接，等已建立连接上的在飞请求处理完，然后退出。跟练 5 会让你验证“关停信号来的时候正好有请求在飞”——那个请求会完整跑完、客户端拿到完整响应，服务才退出。对照 abort：示例里上游服务最后用的是 upstream_server.abort()——直接取消任务，在飞请求中途被砍，客户端拿到一半的响应（流式场景下就是截断）。对照 C：SIGTERM 后停止 accept、drain 完再 exit；k8s 的 terminationGracePeriodSeconds 就是给这个留的时间；nginx 的 quit（优雅）与 stop（立刻）也是同一对概念。注意演示 6 发信号时已无在飞请求，所以立刻退出——这不证明“关停很快”，只证明“没有要等的事”。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 健康检查与计数器：代理最基本的可观测性"
+        },
+        {
+          "kind": "paragraph",
+          "text": "/healthz 只返回三样东西：{\"active\":0,\"status\":\"ok\",\"total\":5}。active 是在飞请求数，用 Arc<AtomicU64> 加 RAII guard 实现：ActiveGuard::new 时 +1，drop 时 -1。handler 中途提前 return、走 ? 返回、甚至 panic（unwind 时也会 drop），计数都不会漏——这就是第 15 天 MutexGuard 与第 40 天 SemaphorePermit 的同一个模式：“借的东西，归还交给 Drop，不交给人记”。total 是代理实际处理过的请求数：演示 5 里 total 是 5（演示 1、2 各 1 个，演示 3 里 2 个成功的，演示 4 涓流 1 个——被 LoadShed 挡掉的 3 个 503 不进 total，因为它们根本没走到 handler）。局限：流式响应下 handler 在响应头发出后就返回了，ActiveGuard 随之 drop，active 归零——但 body 还在往客户端传。想让计数覆盖整个 body，要把计数器挂进 body 的 Stream 里。指标的口径要跟它的实现对得上，写错口径的监控比没有监控更误导人。"
+        },
+        {
+          "kind": "heading",
+          "text": "6. 常见误解与编译报错读法"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "“中间件顺序无所谓”——错。LoadShed 必须包在限流外面；HandleError 必须在 Timeout / LoadShed 外面；TraceLayer 放最外才能看全程。",
+            "“LoadShed 是丢请求的限流”——错。它不排队、直接拒绝；排队的是 ConcurrencyLimit 的 poll_ready；两者叠放的效果是满了立刻 503，排队被截断了。",
+            "“TimeoutLayer 的总超时包括排队”——错。排队在 poll_ready，总超时从 call 才开始计时（第 40 天）；LoadShed 让排队根本不存在，所以总超时在这里管的是“处理时间”。",
+            "“优雅关停就是等所有连接都断开”——错。它等的是在飞的请求；长连接上没有在飞请求时，关停会主动关闭空闲连接。",
+            "“active 计数就是并发连接数”——错。它统计 handler 执行中的请求数；被 LoadShed 挡掉的不算，流式 body 传完也不算。",
+            "“tower 0.5 还有 HandleErrorLayer”——错。tower 0.5 删了它，axum 把它收进了 axum::error_handling::HandleErrorLayer——今天的示例就踩过这一条（从 tower 导入编译失败）。",
+            "报错读法：cannot find HandleErrorLayer in tower——tower 0.5 已移除，改从 axum::error_handling 导入；Error = Infallible 不满足（axum::serve）——栈里有层留下了 BoxError，没包 HandleErrorLayer；expected outer doc comment——//! 只能写在文件或模块开头，函数与结构体上的文档注释用 ///；演示 3 里 5 个请求全是 200、分三批完成——LoadShed 不在栈里（或顺序放反了），只有排队、没有拒绝。"
+          ]
+        },
+        {
+          "kind": "code",
+          "lang": "toml",
+          "code": "[package]\nname = \"rust-day41\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.8\"\ntokio = { version = \"1\", features = [\"full\"] }\ntokio-stream = { version = \"0.1\", features = [\"time\"] }\nserde = { version = \"1\", features = [\"derive\"] }\nserde_json = \"1\"\ntoml = \"0.8\"\nhyper = { version = \"1\", features = [\"client\", \"http1\"] }\nhyper-util = { version = \"0.1\", features = [\"client\", \"client-legacy\", \"tokio\"] }\nhttp-body-util = \"0.1\"\ntracing = \"0.1\"\ntracing-subscriber = { version = \"0.3\", features = [\"env-filter\"] }\ntower = { version = \"0.5\", features = [\"util\", \"timeout\", \"limit\", \"load-shed\"] }\ntower-http = { version = \"0.6\", features = [\"trace\"] }",
+          "caption": "Cargo.toml：依赖（tower 开 util / timeout / limit / load-shed，tower-http 开 trace）"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "code": "//! 第 41 天 · 项目 3 实操（收官）：把一周所学装进同一个代理。\n//!\n//! 第 34-40 天的代理是\"零件\"：白名单（第 34 天）、TOML 配置（第 36 天）、\n//! 流式透传与两档超时（第 37 天）、tracing（第 38 天）、TraceLayer\n//! （第 39 天）、全局限流（第 40 天）。今天把它们拼成一个能验收的\n//! 完整服务，再补三块之前缺的拼图：\n//! 1. 中间件栈：TraceLayer（最外）→ HandleErrorLayer → TimeoutLayer\n//!    （总超时）→ LoadShedLayer → GlobalConcurrencyLimitLayer（最内，\n//!    贴着 Router）——顺序错了，限流与过载保护就失效；\n//! 2. 优雅关停：`with_graceful_shutdown` 让在飞的请求做完再退出，\n//!    而不是直接 abort；\n//! 3. 健康检查与计数器：`/healthz` 返回 active/total，配合 tracing\n//!    就是代理最基本的可观测性。\n//!\n//! 运行：`cargo run`（axum 0.8、hyper 1.x、tower 0.5、tower-http 0.6）。\n//! 首次运行会在当前目录生成一份默认 `config.toml`。\n\nuse std::{\n    collections::HashSet,\n    fs, io,\n    path::Path,\n    sync::{\n        atomic::{AtomicU64, Ordering},\n        Arc,\n    },\n    time::{Duration, Instant},\n};\n\nuse axum::{\n    body::{Body, Bytes},\n    error_handling::HandleErrorLayer,\n    extract::{Path as AxumPath, State},\n    http::{header, HeaderMap, Method, StatusCode, Uri},\n    response::{IntoResponse, Json, Response},\n    routing::get,\n    Router,\n};\nuse http_body_util::{BodyExt, Full, StreamBody};\nuse hyper::{body::Frame, Request};\nuse hyper_util::{client::legacy::Client, rt::TokioExecutor};\nuse serde::Deserialize;\nuse serde_json::json;\nuse tokio::{\n    io::{AsyncReadExt, AsyncWriteExt},\n    net::{TcpListener, TcpStream},\n    sync::oneshot,\n    time::{sleep, timeout},\n};\nuse tokio_stream::StreamExt;\nuse tower::{\n    limit::GlobalConcurrencyLimitLayer,\n    load_shed::{error::Overloaded, LoadShedLayer},\n    timeout::{error::Elapsed, TimeoutLayer},\n    BoxError, ServiceBuilder,\n};\nuse tower_http::trace::TraceLayer;\nuse tracing::{info, warn};\n\n/// 默认监听地址。\nfn default_listen() -> String {\n    \"127.0.0.1:18041\".to_string()\n}\n\n/// 默认头部超时秒数：等响应头最多等多久。\nfn default_header_timeout() -> u64 {\n    2\n}\n\n/// 默认帧间超时秒数：等下一帧数据最多等多久。\nfn default_frame_timeout() -> u64 {\n    1\n}\n\n/// 默认总超时秒数：从代理收到请求到响应完成的最长等待。\nfn default_total_timeout() -> u64 {\n    5\n}\n\n/// 默认全局并发上限：同时在处理的上游请求数。\nfn default_max_concurrency() -> usize {\n    2\n}\n\n/// 代理的完整配置（第 36 天的字段全部保留，只新增两项）。\n#[derive(Debug, Deserialize)]\nstruct ProxyConfig {\n    #[serde(default = \"default_listen\")]\n    listen: String,\n    #[serde(default = \"default_header_timeout\")]\n    header_timeout_secs: u64,\n    #[serde(default = \"default_frame_timeout\")]\n    frame_timeout_secs: u64,\n    #[serde(default = \"default_total_timeout\")]\n    total_timeout_secs: u64,\n    #[serde(default = \"default_max_concurrency\")]\n    max_concurrency: usize,\n    #[serde(default)]\n    upstream: UpstreamConfig,\n}\n\n#[derive(Debug, Deserialize, Default)]\nstruct UpstreamConfig {\n    #[serde(default)]\n    allowed_hosts: Vec<String>,\n}\n\n/// 默认配置文件的文本：首次运行时写到 config.toml。\nconst DEFAULT_CONFIG: &str = r#\"# 项目 3 反向代理的配置文件（第 41 天：收官版）\n# 监听地址\nlisten = \"127.0.0.1:18041\"\n# 等上游响应头最多 2 秒\nheader_timeout_secs = 2\n# 等上游响应体下一帧最多 1 秒（帧间超时）\nframe_timeout_secs = 1\n# 总超时：从代理收到请求到响应完成的最长等待\ntotal_timeout_secs = 5\n# 全局并发上限：同时在处理的上游请求数\nmax_concurrency = 2\n\n[upstream]\n# 白名单：只允许代理到这些 host（host 含端口）\nallowed_hosts = [\"127.0.0.1:18034\", \"127.0.0.1:19999\"]\n\"#;\n\n/// 读配置文件并解析（与第 36 天相同，只多了两项校验）。\nfn load_config(path: &str) -> Result<ProxyConfig, String> {\n    let text = fs::read_to_string(path).map_err(|e| format!(\"读配置文件 {path} 失败：{e}\"))?;\n    let cfg: ProxyConfig =\n        toml::from_str(&text).map_err(|e| format!(\"解析配置文件 {path} 失败：{e}\"))?;\n    if cfg.header_timeout_secs == 0 || cfg.frame_timeout_secs == 0 || cfg.total_timeout_secs == 0 {\n        return Err(format!(\n            \"配置错误：{path} 里 header_timeout_secs、frame_timeout_secs、total_timeout_secs 都不能为 0\"\n        ));\n    }\n    if cfg.max_concurrency == 0 {\n        return Err(format!(\"配置错误：{path} 里 max_concurrency 不能为 0\"));\n    }\n    Ok(cfg)\n}\n\n/// 代理的共享状态：hyper 客户端 + 白名单 + 两档超时 + 两个计数器。\n#[derive(Clone)]\nstruct ProxyState {\n    client: Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>,\n    allowed: Arc<HashSet<String>>,\n    header_timeout_secs: u64,\n    frame_timeout_secs: u64,\n    active: Arc<AtomicU64>,\n    total: Arc<AtomicU64>,\n}\n\n/// RAII 计数器：建好时 active +1，drop 时 active -1——\n/// 在飞请求数永远准，哪怕 handler 中途提前 return。\n/// （局限：流式响应里 handler 返回后 body 还在传，见第 4 节。）\nstruct ActiveGuard(Arc<AtomicU64>);\n\nimpl ActiveGuard {\n    fn new(active: &Arc<AtomicU64>) -> Self {\n        active.fetch_add(1, Ordering::SeqCst);\n        Self(active.clone())\n    }\n}\n\nimpl Drop for ActiveGuard {\n    fn drop(&mut self) {\n        self.0.fetch_sub(1, Ordering::SeqCst);\n    }\n}\n\nasync fn upstream_hello() -> Json<serde_json::Value> {\n    Json(json!({ \"upstream\": \"hello\", \"path\": \"/hello\" }))\n}\n\n/// 每个请求睡 500ms：测并发上限。\nasync fn upstream_slow() -> Json<serde_json::Value> {\n    sleep(Duration::from_millis(500)).await;\n    Json(json!({ \"upstream\": \"slow\", \"elapsed_ms\": 500 }))\n}\n\n/// 每 700ms 吐一帧、共 5 帧：测流式透传是不是还在。\nasync fn upstream_trickle() -> Body {\n    let stream = tokio_stream::iter(1..=5).then(|i| async move {\n        sleep(Duration::from_millis(700)).await;\n        Ok::<_, io::Error>(Bytes::from(format!(\"chunk-{i}\\n\")))\n    });\n    Body::from_stream(stream)\n}\n\n/// 健康检查：返回状态与两个计数器。\nasync fn healthz(State(state): State<ProxyState>) -> Json<serde_json::Value> {\n    Json(json!({\n        \"status\": \"ok\",\n        \"active\": state.active.load(Ordering::SeqCst),\n        \"total\": state.total.load(Ordering::SeqCst),\n    }))\n}\n\n/// 把中间件栈里冒出来的错误翻译成 HTTP 状态码。\n/// `BoxError` 里装的可能是 `Elapsed`（总超时）或 `Overloaded`（过载），\n/// 用 `is::<T>()` 区分——这是 tower 里\"错误先装箱、再向下转型\"的惯用法。\nasync fn handle_error(err: BoxError) -> (StatusCode, String) {\n    if err.is::<Elapsed>() {\n        warn!(\"总超时：请求处理超过总超时上限\");\n        (\n            StatusCode::GATEWAY_TIMEOUT,\n            \"代理总超时：请求处理超过总超时上限\\n\".to_string(),\n        )\n    } else if err.is::<Overloaded>() {\n        warn!(\"过载保护：并发已满，直接拒绝\");\n        (\n            StatusCode::SERVICE_UNAVAILABLE,\n            \"代理过载：并发已满，请稍后重试\\n\".to_string(),\n        )\n    } else {\n        (\n            StatusCode::INTERNAL_SERVER_ERROR,\n            format!(\"代理内部错误：{err}\\n\"),\n        )\n    }\n}\n\n/// 代理 handler：与第 37 天相比，只多了计数器与 ActiveGuard，\n/// 转发逻辑（白名单 → 构造上游请求 → 头部超时 → 流式透传 + 帧间超时）\n/// 一字未动——收官整合不改已验证的零件，只给它们搭架子。\nasync fn proxy_handler(\n    State(state): State<ProxyState>,\n    AxumPath((host, rest)): AxumPath<(String, String)>,\n    uri: Uri,\n    method: Method,\n    headers: HeaderMap,\n    body: Bytes,\n) -> Response {\n    let started = Instant::now();\n    let _guard = ActiveGuard::new(&state.active);\n    state.total.fetch_add(1, Ordering::SeqCst);\n\n    if !state.allowed.contains(&host) {\n        info!(host = %host, path = %rest, status = 403, \"白名单拒绝\");\n        return (StatusCode::FORBIDDEN, format!(\"host {host} 不在白名单里\\n\")).into_response();\n    }\n\n    let mut target = format!(\"http://{host}/{rest}\");\n    if let Some(query) = uri.query() {\n        target.push('?');\n        target.push_str(query);\n    }\n\n    let mut builder = Request::builder().method(method.clone()).uri(&target);\n    for (name, value) in headers.iter() {\n        if name == header::HOST\n            || name == header::CONNECTION\n            || name == header::CONTENT_LENGTH\n            || name == header::TRANSFER_ENCODING\n        {\n            continue;\n        }\n        builder = builder.header(name, value);\n    }\n    let req = match builder.body(Full::new(body)) {\n        Ok(req) => req,\n        Err(err) => {\n            info!(host = %host, path = %rest, status = 400, error = %err, \"构造上游请求失败\");\n            return (StatusCode::BAD_REQUEST, format!(\"构造请求失败：{err}\\n\")).into_response();\n        }\n    };\n\n    // 第一档超时：只等响应头。头没来 = 上游整体没响应，504。\n    let resp = match timeout(\n        Duration::from_secs(state.header_timeout_secs),\n        state.client.request(req),\n    )\n    .await\n    {\n        Err(_) => {\n            info!(host = %host, path = %rest, status = 504, elapsed_ms = started.elapsed().as_millis(), \"等响应头超时\");\n            return (\n                StatusCode::GATEWAY_TIMEOUT,\n                format!(\"上游 {} 秒内没有响应头\\n\", state.header_timeout_secs),\n            )\n                .into_response();\n        }\n        Ok(Err(err)) => {\n            info!(host = %host, path = %rest, status = 502, error = %err, \"上游出错\");\n            return (StatusCode::BAD_GATEWAY, format!(\"上游出错：{err}\\n\")).into_response();\n        }\n        Ok(Ok(resp)) => resp,\n    };\n\n    // 响应头到了：状态码与响应头先原样透传，响应体走流式。\n    let status = resp.status();\n    let mut builder = Response::builder().status(status);\n    for (name, value) in resp.headers().iter() {\n        if name == header::CONNECTION || name == header::TRANSFER_ENCODING {\n            continue;\n        }\n        builder = builder.header(name, value);\n    }\n\n    // 第二档超时：帧间超时。`into_data_stream()` 把响应体变成\n    // `Stream<Item = Result<Bytes, hyper::Error>>`；`timeout()` 给\n    // 每一帧单独计时——超过 1 秒没等到下一帧，流就返回超时错误。\n    let frame_timeout = Duration::from_secs(state.frame_timeout_secs);\n    let data_stream = resp.into_body().into_data_stream();\n    let timed = data_stream.timeout(frame_timeout);\n    let mapped = timed.map(|item| match item {\n        Ok(Ok(bytes)) => Ok(Frame::data(bytes)),\n        Ok(Err(err)) => Err(io::Error::other(err)),\n        Err(_) => {\n            warn!(\"响应体流式转发中断：上游超过 1 秒没有新数据\");\n            Err(io::Error::new(\n                io::ErrorKind::TimedOut,\n                \"上游响应体停顿超过 1 秒\",\n            ))\n        }\n    });\n    let body = Body::new(StreamBody::new(mapped));\n    info!(\n        host = %host,\n        path = %rest,\n        status = status.as_u16(),\n        elapsed_ms = started.elapsed().as_millis(),\n        \"响应头已发出，开始流式转发响应体\"\n    );\n    builder.body(body).unwrap()\n}\n\n/// 裸 TCP 客户端：发原始 HTTP 请求、读完整响应（复用第 32、34 天的手法）。\nasync fn raw_request(port: u16, request: &str) -> String {\n    let mut stream = TcpStream::connect(format!(\"127.0.0.1:{port}\"))\n        .await\n        .unwrap();\n    stream.write_all(request.as_bytes()).await.unwrap();\n    let mut buf = Vec::new();\n    stream.read_to_end(&mut buf).await.unwrap();\n    String::from_utf8_lossy(&buf).into_owned()\n}\n\n/// 裸 TCP 客户端（逐段读）：先逐字节读响应头，再一 `read()` 一段地\n/// 读响应体、每段打印到达时间与字节数——用来证明响应体是\"流\"着来的。\nasync fn raw_request_chunked(port: u16, request: &str) {\n    let mut stream = TcpStream::connect(format!(\"127.0.0.1:{port}\"))\n        .await\n        .unwrap();\n    stream.write_all(request.as_bytes()).await.unwrap();\n\n    // 先读响应头（读到第一个空行）。\n    let mut head = Vec::new();\n    let mut byte = [0u8; 1];\n    loop {\n        stream.read_exact(&mut byte).await.unwrap();\n        head.push(byte[0]);\n        if head.ends_with(b\"\\r\\n\\r\\n\") {\n            break;\n        }\n    }\n    println!(\"响应头：\\n{}\", String::from_utf8_lossy(&head));\n\n    // 再逐段读响应体：每次 read() 返回就记一笔时间与字节数。\n    let started = Instant::now();\n    let mut buf = vec![0u8; 65536];\n    let mut total = 0usize;\n    let mut reads = 0usize;\n    loop {\n        match stream.read(&mut buf).await {\n            Ok(0) => break, // 对端关闭：响应体结束（或中途断开）。\n            Ok(n) => {\n                reads += 1;\n                total += n;\n                let text = String::from_utf8_lossy(&buf[..n]);\n                println!(\n                    \"  +{:>5}ms 第 {reads} 次读到 {n} 字节：{}\",\n                    started.elapsed().as_millis(),\n                    text.escape_debug()\n                );\n            }\n            Err(e) => {\n                println!(\"  读出错：{e}\");\n                break;\n            }\n        }\n    }\n    println!(\n        \"  结束：共 {total} 字节，分 {reads} 次读到，总耗时 {}ms\",\n        started.elapsed().as_millis()\n    );\n}\n\n#[tokio::main]\nasync fn main() {\n    tracing_subscriber::fmt()\n        .with_env_filter(\"rust_day41=info\")\n        .init();\n\n    if !Path::new(\"config.toml\").exists() {\n        fs::write(\"config.toml\", DEFAULT_CONFIG).unwrap();\n        println!(\"已生成默认 config.toml（头部超时 2 秒、帧间超时 1 秒、总超时 5 秒、并发上限 2）\");\n    }\n    let cfg = match load_config(\"config.toml\") {\n        Ok(cfg) => cfg,\n        Err(e) => {\n            eprintln!(\"启动失败：{e}\");\n            std::process::exit(1);\n        }\n    };\n    println!(\"生效的配置：{cfg:?}\");\n\n    // 上游模拟服务：18034。\n    let upstream = Router::new()\n        .route(\"/hello\", get(upstream_hello))\n        .route(\"/slow\", get(upstream_slow))\n        .route(\"/trickle\", get(upstream_trickle));\n    let upstream_listener = TcpListener::bind(\"127.0.0.1:18034\").await.unwrap();\n    let upstream_server =\n        tokio::spawn(async move { axum::serve(upstream_listener, upstream).await.unwrap() });\n\n    // 反向代理：中间件栈从外到内——\n    // TraceLayer（看全程）→ HandleErrorLayer（把超时/过载错误翻译成\n    // 504/503）→ TimeoutLayer（总超时）→ LoadShedLayer（满了立刻拒绝）\n    // → GlobalConcurrencyLimitLayer（全局并发上限）→ Router。\n    // ServiceBuilder 里先写的层在最外层。\n    let state = ProxyState {\n        client: Client::builder(TokioExecutor::new()).build_http(),\n        allowed: Arc::new(cfg.upstream.allowed_hosts.iter().cloned().collect()),\n        header_timeout_secs: cfg.header_timeout_secs,\n        frame_timeout_secs: cfg.frame_timeout_secs,\n        active: Arc::new(AtomicU64::new(0)),\n        total: Arc::new(AtomicU64::new(0)),\n    };\n    let app = Router::new()\n        .route(\"/healthz\", get(healthz))\n        .route(\n            \"/proxy/{host}/{*rest}\",\n            get(proxy_handler).post(proxy_handler),\n        )\n        .layer(\n            ServiceBuilder::new()\n                .layer(TraceLayer::new_for_http())\n                .layer(HandleErrorLayer::new(handle_error))\n                .layer(TimeoutLayer::new(Duration::from_secs(\n                    cfg.total_timeout_secs,\n                )))\n                .layer(LoadShedLayer::new())\n                .layer(GlobalConcurrencyLimitLayer::new(cfg.max_concurrency)),\n        )\n        .with_state(state);\n\n    let proxy_listener = TcpListener::bind(&cfg.listen).await.unwrap();\n    println!(\"上游监听 127.0.0.1:18034，代理监听 {}\", cfg.listen);\n    // 优雅关停的开关：演示跑完后发一个信号，服务等在飞请求做完再退出。\n    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();\n    let proxy_server = tokio::spawn(async move {\n        axum::serve(proxy_listener, app)\n            .with_graceful_shutdown(async {\n                shutdown_rx.await.ok();\n            })\n            .await\n            .unwrap();\n    });\n\n    sleep(Duration::from_millis(100)).await;\n\n    println!(\"--- 1. 小响应，正常转发 ---\");\n    println!(\n        \"{}\",\n        raw_request(\n            18041,\n            \"GET /proxy/127.0.0.1:18034/hello HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n\n    println!(\"--- 2. 白名单外的 host → 403 ---\");\n    println!(\n        \"{}\",\n        raw_request(\n            18041,\n            \"GET /proxy/127.0.0.1:19998/hello HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n\n    println!(\"--- 3. 5 个并发请求打 /slow（每请求 500ms），并发上限 2 ---\");\n    println!(\"    预期：2 个 200（约 500ms）+ 3 个 503（立刻拒绝，几乎不耗时）\");\n    let mut handles = Vec::new();\n    for i in 0..5u32 {\n        handles.push(tokio::spawn(async move {\n            let t0 = Instant::now();\n            let resp = raw_request(\n                18041,\n                \"GET /proxy/127.0.0.1:18034/slow HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\",\n            )\n            .await;\n            (\n                i,\n                t0.elapsed(),\n                resp.lines().next().unwrap_or(\"\").to_string(),\n            )\n        }));\n    }\n    for h in handles {\n        let (i, elapsed, status) = h.await.unwrap();\n        println!(\"请求 {i} 耗时 {}ms，{status}\", elapsed.as_millis());\n    }\n\n    println!(\"--- 4. 涓流响应：5 帧、每帧间隔 700ms，流式透传还在 ---\");\n    raw_request_chunked(\n        18041,\n        \"GET /proxy/127.0.0.1:18034/trickle HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\",\n    )\n    .await;\n\n    println!(\"--- 5. 健康检查：/healthz 看计数器 ---\");\n    println!(\n        \"{}\",\n        raw_request(\n            18041,\n            \"GET /healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"\n        )\n        .await\n    );\n\n    println!(\"--- 6. 优雅关停：发关停信号，等在飞请求做完再退出 ---\");\n    let _ = shutdown_tx.send(());\n    proxy_server.await.unwrap();\n    println!(\"代理已优雅关停（在飞请求全部做完才退出）\");\n    upstream_server.abort();\n}",
+          "caption": "src/main.rs：收官版完整代理（527 行）"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "code": "cargo run\ncargo clippy --all-targets -- -D warnings\ncargo fmt --check",
+          "caption": "运行方法"
+        },
+        {
+          "kind": "paragraph",
+          "text": "预期输出要点：演示 1 正常 200；演示 2 白名单外 403；演示 3 里 2 个 200 各花约 503ms、3 个 503 只花 0-1ms——被拒绝的请求根本没进排队（LoadShed 的证据）；演示 4 的 5 帧仍在约 701 / 1403 / 2104 / 2805 / 3506ms 陆续到达——收官整合没有破坏流式透传；演示 5 的 total 是 5（演示 1、2 各 1 个，演示 3 里 2 个成功的，演示 4 涓流 1 个——被 LoadShed 挡掉的 3 个 503 没进 handler），active 是 0；演示 3 里哪两个请求拿到 200 不固定（第二次跑是请求 1 与请求 3），但 2 个 200 + 3 个 503 的数量固定。"
+        },
+        {
+          "kind": "callout",
+          "text": "注意：本机 /tmp 是 512M 的 tmpfs，target 目录会把它撑满——请把工程建在 home 目录下，不要建在 /tmp 里。另外 HandleErrorLayer 在 tower 0.5 里已被移除，要从 axum::error_handling 导入，从 tower 导入会编译失败。"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "并发上限改大改小：把 config.toml 里的 max_concurrency 分别改成 1 与 5，重启，各跑一遍演示 3——改成 1 时应是 1 个 200 + 4 个 503，改成 5 时 5 个全是 200（约 500ms 同时回）。体会“200 的个数就是并发上限”。",
+            "删掉 LoadShedLayer：把栈里的 .layer(LoadShedLayer::new()) 删掉，重跑演示 3——5 个请求应该全部 200，分三批完成（约 500 / 1000 / 1500ms）。体会“没有 LoadShed 就只有排队、没有拒绝”。",
+            "两层顺序对调：把 LoadShedLayer 与 GlobalConcurrencyLimitLayer 的书写顺序对调（限流在外、LoadShed 在内），重跑演示 3——503 应该消失了，5 个请求又变回分三批排队完成。体会“LoadShed 必须包在限流外面”。",
+            "（可选）被拒绝的请求也计数：在 handle_error 里给 503 单独加一个计数器（把 Arc<AtomicU64> 用闭包传进错误处理函数），/healthz 里多返回一个 rejected 字段；重跑演示 3，验证 rejected 是 3、total 仍是 5。",
+            "（可选）关停时正好有请求在飞：把示例改成常驻服务，curl 发一个 /slow 的同时发关停信号，看那个请求是不是完整跑完、客户端拿到完整响应，服务才退出。"
+          ],
+          "verification": "示例 cargo run 六组演示正确、clippy 零警告、fmt 通过；跟练 1 与跟练 2 都实测过（并发上限改动前后的 200 个数、删掉 LoadShed 后排队代替拒绝）；跟练 3 能说清顺序对调后 503 为什么消失；卡点清单已更新（中间件栈顺序 / LoadShed 的 poll_ready 短路 / 总超时与两档超时的分工 / 优雅关停 / /healthz 与计数器口径）"
+        }
+      ],
+      "checklist": [
+        "能不查书解释：中间件栈五层的分工与顺序、LoadShed 的 poll_ready 短路、总超时与两档超时的分工、优雅关停与 abort 的区别、/healthz 两个计数器的口径",
+        "示例在本机 cargo run 通过，六组演示正确（200 / 403 / 2 个 200 + 3 个 503 / 涓流逐帧 / healthz 计数器 / 优雅关停），clippy 零警告、fmt 通过",
+        "能说清演示 3 里 3 个 503 为什么只花 0-1ms、演示 5 里 total 为什么是 5 而不是 8",
+        "跟练 1、2、3 已实测（并发上限改动、删掉 LoadShed、两层顺序对调）",
+        "卡点清单已更新（中间件栈顺序 / LoadShed / 总超时 / 优雅关停 / 计数器口径），项目 3 验收通过"
+      ],
+      "dayNumber": 41,
+      "goal": "把第 34–40 天的零件拼成一个能验收的完整代理：五层中间件栈、过载保护、优雅关停与健康检查。",
+      "lessonDate": "2026-12-05",
+      "quiz": [
+        {
+          "q": "中间件栈从外到内五层各是什么、各管什么？顺序错了会怎样（举两个例子）？",
+          "a": "从外到内：TraceLayer（看全程、建 span）→ HandleErrorLayer（把 BoxError 翻译成 504 / 503 / 500）→ TimeoutLayer（总超时 5 秒，从 call 开始计时）→ LoadShedLayer（满了立刻拒绝）→ GlobalConcurrencyLimitLayer（全局并发上限 2）→ Router。顺序错了：LoadShed 与限流层对调，503 消失、只剩排队；HandleErrorLayer 放到 Timeout / LoadShed 里面，够不着它们的错误，且栈的错误类型是 BoxError、axum::serve 要求 Infallible，编译失败。"
+        },
+        {
+          "q": "LoadShed 是怎么做到“满了立刻 503 而不是排队”的？它短路的是哪一步？为什么它必须包在限流层外面？",
+          "a": "LoadShed 的 poll_ready 恒返回 Ready（短路），hyper 以为可以发了立刻调 call；LoadShed 在 call 里用空 waker 当场再查一次内层 readiness，有许可就转发、没有就立刻返回 Overloaded 错误——不用等。它必须包在限流层外面，因为它要“替调用方先问一句”，问的对象就是被它包住的限流层。"
+        },
+        {
+          "q": "TimeoutLayer 的总超时与第 37 天的两档超时各管哪一段？排队等待计入总超时吗？为什么？",
+          "a": "总超时管“从代理收到请求到响应完成”的处理时间（TimeoutLayer，从 call 开始计时）；两档超时是 handler 内部的：头部超时管“等响应头”，帧间超时管“等下一帧数据”。排队等待不计入总超时——排队在 poll_ready，总超时从 call 才开始计时；LoadShed 让排队根本不存在，所以总超时在这里管的是处理时间。"
+        },
+        {
+          "q": "优雅关停与直接 abort 有什么区别？with_graceful_shutdown 等的是什么？",
+          "a": "abort 直接取消任务，在飞请求中途被砍，客户端拿到一半的响应；优雅关停先停止接受新连接，再等已建立连接上的在飞请求处理完才退出。with_graceful_shutdown 等的就是在飞的请求。"
+        },
+        {
+          "q": "/healthz 的 active 与 total 各统计什么？被 LoadShed 挡掉的 3 个 503 为什么不进 total？流式响应下 active 计数有什么局限？",
+          "a": "active 是 handler 正在执行的请求数（ActiveGuard 建好 +1、drop -1）；total 是实际走到 handler 的请求数。被 LoadShed 挡掉的 503 没走到 handler，所以不进 total。流式响应下 handler 在响应头发出后就返回了，ActiveGuard 随之 drop，active 归零——但 body 还在往客户端传，所以 active 不统计“body 还在传”的连接。"
+        }
+      ],
+      "summary": "项目 3 收官：中间件栈 TraceLayer→HandleErrorLayer→TimeoutLayer→LoadShedLayer→GlobalConcurrencyLimitLayer，5 并发下 2 个 200 + 3 个 503，另有优雅关停与 /healthz 计数器。",
+      "title": "项目 3 实操（收官）：把一周所学装进同一个代理",
+      "weekNumber": 6
     }
   ]
 }
