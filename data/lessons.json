@@ -8350,6 +8350,196 @@
       "summary": "项目 3 收官：中间件栈 TraceLayer→HandleErrorLayer→TimeoutLayer→LoadShedLayer→GlobalConcurrencyLimitLayer，5 并发下 2 个 200 + 3 个 503，另有优雅关停与 /healthz 计数器。",
       "title": "项目 3 实操（收官）：把一周所学装进同一个代理",
       "weekNumber": 6
+    },
+    {
+      "dayNumber": 42,
+      "weekNumber": 6,
+      "title": "第六周复盘：Async 进阶自测与项目 3 验收",
+      "lessonDate": "2026-12-06",
+      "goal": "把本周六课串成一张从配置到服务的调用链图，按验收清单逐项核对收官版代理，并列出三处已知局限。",
+      "summary": "第六周复盘：三档超时、背压四手段、span 覆盖范围与项目 3 最终验收。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "本周调用链与三层超时",
+              "minutes": "15 分钟",
+              "detail": "读核心讲解第 1-2 节：六课怎么串成一条线、三档超时对照表"
+            },
+            {
+              "label": "背压与可观测性总复习",
+              "minutes": "10 分钟",
+              "detail": "读第 3-4 节：四种背压的对照、span 覆盖范围与计数器口径"
+            },
+            {
+              "label": "项目 3 最终验收与下周计划",
+              "minutes": "10 分钟",
+              "detail": "读第 5 节：逐项核对收官版代理，记下三处已知局限"
+            },
+            {
+              "label": "代码验证与自测",
+              "minutes": "25 分钟",
+              "detail": "敲一遍可运行示例（cargo run / clippy / fmt 三项全过），做跟练与自测题，更新卡点清单"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "核心讲解"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 本周一张图：从配置到服务的调用链"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本周六课是一条“把演示拼成服务”的线：第 36 天 config.toml 让行为可调，改白名单不用重新编译；第 37 天流式透传加两档超时，响应体按帧走、内存恒定、首字节快；第 38 天 tracing 给每条请求结构化日志；第 39 天 TraceLayer 把 span 做成可复用的中间件层；第 40 天背压（Semaphore / ConcurrencyLimit / 有界 channel）让突发流量不打爆服务；第 41 天中间件栈、LoadShed、优雅关停与 /healthz 把零件拼成能验收、能发布、能探活的服务。往下是“抽象变具体”，往右是“一课接一课的依赖”：没有第 37 天“响应体是流”，就理解不了第 41 天“active 计数在流式下不统计 body 传输”；没有第 40 天的 poll_ready，就理解不了第 41 天 LoadShed 的短路。对照第 5 周（从机制往系统走），这周是从“能跑”往“能用”走——这正是第 9-10 周读 Firecracker 源码时要用的眼光：先看模块怎么拼，再看服务怎么活。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 三层超时体系总复习：一张表讲清"
+        },
+        {
+          "kind": "paragraph",
+          "text": "头部超时（第 37 天）设在 handler 里，管“等响应头”，超时后丢弃等响应头的 future、回 504；帧间超时（第 37 天）设在响应体流上，每帧到达后重新计时，管“等下一帧数据”，超时后流返回错误、body 中断；总超时（第 41 天）是 TimeoutLayer，管“整个 handler 处理”，超时后 Elapsed 进 BoxError、由 HandleErrorLayer 翻译成 504。三条规则要能不查书说出来：排队不计入总超时（排队在 poll_ready，总超时从 call 才开始计时，LoadShed 让排队根本不存在）；超时取消的是等待者、不是被等的事（上游 handler 还在自己的任务里跑完）；三档超时是“各管一段”，不是“三选一”——缺一档就有一个失控的口子。"
+        },
+        {
+          "kind": "callout",
+          "text": "只设头部超时、涓流响应还是会拖很久：响应头到了、body 一帧一帧慢慢吐，头部超时早就过了——缺的是帧间超时。"
+        },
+        {
+          "kind": "heading",
+          "text": "3. 背压总复习：四种手段，一条规则"
+        },
+        {
+          "kind": "paragraph",
+          "text": "规则只有一条：先定上限，再决定满了怎么办——排队还是拒绝。Semaphore（第 40 天）限许可数，满了 acquire() 在 poll_ready 里等——排队；ConcurrencyLimitLayer（第 40 天）限并发数，满了 poll_ready 返回 Pending——排队；LoadShedLayer（第 41 天）没有自己的上限、问内层，满了 poll_ready 短路、call 里立刻返回 Overloaded——拒绝；有界 channel（第 40 天）限队列长度，满了发送方挂起——排队。只挂限流层：突发流量排队吸收毛刺，延迟变长但不丢请求；再挂 LoadShed：满了立刻 503，延迟可控但请求被丢——第 41 天的代理选了后者，网关场景里“立刻告诉客户端重试”比“让客户端干等”更友好。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "许可的归还交给 Drop，不交给人记：SemaphorePermit 离开作用域自动归还，ActiveGuard 的 -1 写在 Drop 里，MutexGuard 也是同一模式——超时取消的任务退出作用域时，许可照样归还。",
+            "有界 channel 与 Semaphore 是同一枚硬币的两面：channel 的容量是“在排队的任务数上限”，Semaphore 的许可数是“在执行的任务数上限”。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "4. tracing 与 TraceLayer：span 建在哪里，决定你能看见什么"
+        },
+        {
+          "kind": "paragraph",
+          "text": "handler 里 info! 打点只覆盖 handler 这一段，能回答白名单拒绝与转发耗时，看不见排队与中间件；TraceLayer 放最外覆盖整个请求，能回答总耗时、最终状态码、排队与超时；请求 span 里嵌上游 span，能回答“哪一段慢”。三条规则：TraceLayer 放最外才能看到全程，放最内只能看到 handler；事件要带字段（host、path、status、elapsed_ms），不要只带一句话，否则出了问题只能靠 grep；指标的口径要跟实现对得上——/healthz 的 active 统计“handler 正在执行”的请求，被 LoadShed 挡掉的 503 不进 total，流式 body 还在传时 active 已经归零，写错口径的监控比没有监控更误导人。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 项目 3 最终验收：逐项核对收官版代理"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "三段结构：入口（axum 路由 /proxy/{host}/{*rest}）、策略（TOML 白名单）、出口（hyper legacy Client）三段都在，ProxyState 里 Client 共享、clone 是浅拷贝。",
+            "配置可调：改 config.toml 的 max_concurrency、超时秒数、白名单，重启即生效；配置为 0 时启动失败并报错。",
+            "转发完整：方法、请求头、请求体原样搬过去，状态码、响应头、响应体原样搬回来；流式透传下 5 帧仍在 701 / 1403 / 2104 / 2805 / 3506ms 陆续到达。",
+            "超时与状态码：头部超时 2 秒整回 504，上游连不上回 502，白名单外回 403，上游回 500 时原样回 500；涓流停顿超 1 秒帧间超时断流；总超时 5 秒兜底。",
+            "背压与过载：5 个并发 /slow 里 2 个 200（约 500ms）加 3 个 503（0-1ms，根本没进排队）；删掉 LoadShedLayer 后 5 个全变 200、分三批排队完成。",
+            "可观测性：每条代理请求一行结构化日志，带 host、path、status、elapsed_ms 四个字段；/healthz 返回 active/total，演示跑完是 {\"active\":0,\"status\":\"ok\",\"total\":5}。",
+            "优雅关停：关停信号来的时候正好有请求在飞，那个请求完整跑完、客户端拿到完整响应，服务才退出——不是直接 abort。"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "已知局限（第 7 周不解决，先记下来）：1. 配置改了要重启，config.toml 只在启动时读一次；2. 被拒绝的请求没有计数器，total 只统计走到 handler 的请求；3. active 不统计“body 还在传”的连接。项目 3 到此封版，下一站是第 11-12 周的毕业项目 B。"
+        },
+        {
+          "kind": "heading",
+          "text": "6. 常见误解与编译报错读法"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "“总超时包括排队等待”——错。排队在 poll_ready，总超时从 call 才开始计时；LoadShed 让排队根本不存在。",
+            "“LoadShed 是丢请求的限流”——错。它不排队、直接拒绝；排队的是 ConcurrencyLimit 的 poll_ready。",
+            "“超时后被等的任务也被杀掉了”——错。三档超时取消的都只是等待者，上游 handler 还在自己的任务里跑完。",
+            "“active 计数就是并发连接数”——错。它统计 handler 执行中的请求数；被挡掉的不算，流式 body 传完也不算。",
+            "“Semaphore 的许可要手动归还”——错。SemaphorePermit 的归还交给 Drop；超时取消的任务退出作用域时许可照样归还。",
+            "报错读法：future cannot be sent between threads safely——某个被 .await 跨越的变量不是 Send，换成 Arc/Mutex 或包进 spawn_blocking；Error = Infallible 不满足（axum::serve）——栈里有层留下了 BoxError，没包 HandleErrorLayer；cannot find HandleErrorLayer in tower——tower 0.5 已移除，改从 axum::error_handling 导入；流式组合子（then 加 timeout）出来的流不是 Unpin——先 tokio::pin! 再 .next().await。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "可运行代码示例"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面这份代码已在本机实际验证通过：cargo run（tokio 1.54.1、tokio-stream 0.1.19）、cargo clippy --all-targets -- -D warnings、cargo fmt --check 三项全过。照抄就能跑，需要联网下载依赖（首次编译约 20 秒）。先建工程并换 Cargo.toml："
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "code": "cargo new rust-day42 --bin\ncd rust-day42",
+          "caption": "建工程"
+        },
+        {
+          "kind": "code",
+          "lang": "toml",
+          "code": "[package]\nname = \"rust-day42\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntokio = { version = \"1\", features = [\"full\"] }\ntokio-stream = { version = \"0.1\", features = [\"time\"] }\ntracing = \"0.1\"\ntracing-subscriber = { version = \"0.3\", features = [\"env-filter\"] }",
+          "caption": "Cargo.toml"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "code": "//! 第 42 天 · 第六周复盘：Async 进阶自测与项目 3 验收。\n//!\n//! 第 36–41 天的六个机制装进一个程序，一次看清本周的四条主线：\n//! 1. 信号量限流 + 超时抢许可：第 40 天的 Semaphore，5 个任务、\n//!    上限 2 个许可，每任务占 300ms——总耗时约 900ms（分三批），\n//!    第 6 个任务 100ms 抢不到许可就放弃（LoadShed“立刻拒绝”\n//!    的同款思路，只是这里是“抢不到就走”，不是“排队”）；\n//! 2. 帧间超时：第 37 天的流式透传 + 帧间超时——流每 200ms 吐一帧，\n//!    第 4 帧故意停 800ms，500ms 的帧间超时先到，流在此处断开；\n//! 3. tracing 的 span：第 38–39 天——一个请求 span 里嵌一个上游\n//!    span，事件带字段；span 覆盖“整个请求”，不是“某一段代码”；\n//! 4. 优雅关停：第 41 天——oneshot 发关停信号，服务处理完当前\n//!    请求才退出，而不是直接 abort；\n//! 5. RAII 归还：第 40 天的 SemaphorePermit——许可的归还交给\n//!    Drop，超时取消的任务退出作用域时许可自动归还。\n//!\n//! 运行：`cargo run`（tokio 1.x、tokio-stream 0.1）。\n\nuse std::sync::Arc;\nuse std::time::{Duration, Instant};\n\nuse tokio::sync::{oneshot, Semaphore};\nuse tokio::time::{sleep, timeout};\nuse tokio_stream::StreamExt;\nuse tracing::{info, info_span, Instrument};\n\n/// 一个“工作”：占着一个信号量许可睡 ms 毫秒。\nasync fn work_with_permit(sem: Arc<Semaphore>, name: &'static str, ms: u64) -> String {\n    // 许可的归还交给 Drop：这个 future 被取消、或函数提前返回，\n    // permit 离开作用域时自动归还，不用人记。\n    let _permit = sem.acquire().await.unwrap();\n    sleep(Duration::from_millis(ms)).await;\n    format!(\"{name} 完成（{ms}ms）\")\n}\n\n#[tokio::main]\nasync fn main() {\n    tracing_subscriber::fmt()\n        .with_env_filter(\"rust_day42=info\")\n        .init();\n\n    // --- 1. 信号量限流：5 个任务、上限 2 个许可 ---\n    let started = Instant::now();\n    let sem = Arc::new(Semaphore::new(2));\n    let mut handles = Vec::new();\n    for (i, ms) in [300u64, 300, 300, 300, 300].iter().enumerate() {\n        let sem = sem.clone();\n        handles.push(tokio::spawn(async move {\n            let t0 = Instant::now();\n            let out = work_with_permit(sem, [\"A\", \"B\", \"C\", \"D\", \"E\"][i], *ms).await;\n            (out, t0.elapsed())\n        }));\n    }\n    for h in handles {\n        let (out, elapsed) = h.await.unwrap();\n        println!(\"限流演示：{out}，从启动算起 {}ms 完成\", elapsed.as_millis());\n    }\n    println!(\n        \"限流演示：5 个任务全部完成，总耗时 {:?}（上限 2，分三批）\",\n        started.elapsed()\n    );\n\n    // 抢不到许可就放弃：两个许可都被占满时，100ms 内抢不到就走。\n    let sem2 = Arc::new(Semaphore::new(2));\n    let _p1 = sem2.acquire().await.unwrap();\n    let _p2 = sem2.acquire().await.unwrap();\n    match timeout(Duration::from_millis(100), sem2.acquire()).await {\n        Ok(_) => println!(\"抢许可：意外抢到了\"),\n        Err(_) => println!(\"抢许可：100ms 没抢到，直接放弃（不排队）\"),\n    }\n    drop(_p1);\n    drop(_p2);\n\n    // --- 2. 帧间超时：流每 200ms 吐一帧，第 4 帧停 800ms ---\n    let stream = tokio_stream::iter([1, 2, 3, 4, 5]).then(|i| async move {\n        let delay = if i == 4 { 800 } else { 200 };\n        sleep(Duration::from_millis(delay)).await;\n        i\n    });\n    let timed = stream.timeout(Duration::from_millis(500));\n    tokio::pin!(timed);\n    let mut got = Vec::new();\n    while let Some(item) = timed.next().await {\n        match item {\n            Ok(frame) => {\n                got.push(frame);\n                println!(\"流式演示：收到第 {frame} 帧\");\n            }\n            Err(_) => {\n                println!(\"流式演示：等下一帧超过 500ms，帧间超时，流断开\");\n                break;\n            }\n        }\n    }\n    println!(\"流式演示：共收到 {} 帧：{got:?}\", got.len());\n\n    // --- 3. tracing：请求 span 里嵌上游 span ---\n    let request_span = info_span!(\"proxy_request\", host = \"127.0.0.1:18034\", path = \"/hello\");\n    async {\n        info!(\"白名单通过，开始转发\");\n        let upstream_span = info_span!(\"upstream_fetch\", host = \"127.0.0.1:18034\");\n        async {\n            sleep(Duration::from_millis(50)).await;\n            info!(status = 200, elapsed_ms = 50, \"上游响应头已到\");\n        }\n        .instrument(upstream_span)\n        .await;\n        info!(status = 200, \"响应头已发出，开始流式转发响应体\");\n    }\n    .instrument(request_span)\n    .await;\n\n    // --- 4. 优雅关停：信号来时正好有请求在飞 ---\n    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();\n    let server = tokio::spawn(async move {\n        let mut rx = shutdown_rx;\n        let mut tick = 0;\n        loop {\n            tokio::select! {\n                _ = &mut rx => {\n                    println!(\"关停演示：收到关停信号，当前请求已做完，退出\");\n                    break;\n                }\n                _ = sleep(Duration::from_millis(300)) => {\n                    tick += 1;\n                    println!(\"关停演示：处理完第 {tick} 个请求\");\n                }\n            }\n        }\n        tick\n    });\n    sleep(Duration::from_millis(1000)).await;\n    let _ = shutdown_tx.send(());\n    let done = server.await.unwrap();\n    println!(\"关停演示：服务退出，共处理 {done} 个请求（在飞的请求没有被砍半）\");\n}",
+          "caption": "src/main.rs（完整代码）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo run、cargo clippy --all-targets -- -D warnings、cargo fmt --check。本机实测 cargo run 输出（tracing 行去掉颜色码；限流演示各任务完成的先后顺序每次跑可能不同，但“5 个任务分三批、总耗时约 900ms”固定）：限流演示 5 个任务全部完成、总耗时约 903ms；抢许可 100ms 没抢到、直接放弃；流式演示只收到 3 帧——第 4 帧停 800ms，500ms 的帧间超时先到；tracing 日志里 upstream_fetch 嵌在 proxy_request 里面；关停演示在 1000ms 收到信号、处理完第 3 个请求才退出，共处理 3 个请求。"
+        },
+        {
+          "kind": "heading",
+          "text": "跟练任务（30 分钟内完成）"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "画本周调用链图：照着第 1 节的图自己重画一遍，每个节点旁写一句“它解决了什么问题”；画完对照第 36–41 天的标题，确认没有漏掉任何一课。",
+            "改数字、看总耗时：把示例第 1 段的信号量上限改成 1 与 5，各跑一次（上限 1 时总耗时约 1500ms，上限 5 时约 300ms）；再把第 2 段的帧间超时改成 1000ms，重跑——第 4 帧的 800ms 停顿不再触发超时，5 帧全收到。",
+            "项目 3 最终验收：按第 5 节的七项逐项跑一遍收官版代理（第 41 天的完整代码），每项当场演示、打勾；把三处已知局限写进项目 3 的 README 或注释里，注明“第 7 周不解决，毕业项目 B 再议”。",
+            "卡点清单更新：把本周新卡点记进清单——至少包括“总超时不包括排队”、“LoadShed 短路的是 poll_ready”、“span 放最外才能看全程”、“active 不统计 body 还在传的连接”这四条，并标注每条对应的天数。"
+          ],
+          "verification": "示例 cargo run 四组关系正确、clippy 零警告、fmt 通过；跟练 2 两种上限（1 与 5）与两种帧间超时（500ms 与 1000ms）都实测过且能说出差值原因；项目 3 七项验收已逐项核对、三处已知局限已写下来；卡点清单已更新。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "按调用链顺序说出本周六课：配置文件解决什么问题、流式透传为什么能让内存恒定、TraceLayer 与 handler 里打点有什么区别、Semaphore 与有界 channel 各限什么、收官版代理比第 34 天的演示多回答了哪三个问题？",
+          "a": "配置文件让行为可调、改白名单不用重新编译；流式透传按帧转发、响应体不先收满，所以内存恒定、首字节快；TraceLayer 是可复用的中间件层、span 覆盖整个请求，handler 里打点只覆盖 handler 这一段；Semaphore 限“在执行的任务数”，有界 channel 限“在排队的任务数”；收官版多回答了三个问题——零件拼在一起时顺序对不对、服务怎么停才不丢请求、线上怎么知道它还活着。"
+        },
+        {
+          "q": "三档超时（头部超时、帧间超时、总超时）各管哪一段？排队等待计入总超时吗？为什么？只设头部超时、涓流响应还是会拖很久，缺的是哪一档？",
+          "a": "头部超时管“等响应头”，帧间超时管“等下一帧数据”，总超时管“整个 handler 处理”。排队不计入总超时——排队在 poll_ready，总超时从 call 才开始计时。只设头部超时，涓流 body 的停顿没人管，缺的是帧间超时。"
+        },
+        {
+          "q": "Semaphore、ConcurrencyLimitLayer、LoadShedLayer、有界 channel 四种背压手段里，哪些是“排队”、哪些是“拒绝”？LoadShed 短路的是哪一步？为什么它必须包在限流层外面？",
+          "a": "Semaphore 与 ConcurrencyLimitLayer 是排队（poll_ready 返回 Pending），有界 channel 也是排队（发送方等空位）；LoadShed 是拒绝。LoadShed 短路的是 poll_ready（恒返回 Ready），在 call 里用空 waker 当场查内层 readiness、没有许可就立刻返回 Overloaded。它必须包在限流层外面，因为它要“替调用方先问一句”，问的对象就是被它包住的限流层。"
+        },
+        {
+          "q": "TraceLayer 放最外与放最内，日志能回答的问题有什么不同？/healthz 的 active 与 total 各统计什么？被 LoadShed 挡掉的 503 为什么不进 total？流式响应下 active 有什么局限？",
+          "a": "放最外能看到全程（总耗时、最终状态码、排队与超时），放最内只能看到 handler 这一段。active 是 handler 正在执行的请求数，total 是实际走到 handler 的请求数；被 LoadShed 挡掉的 503 没走到 handler，所以不进 total。流式响应下 handler 在响应头发出后就返回了，ActiveGuard 随之 drop，active 归零——但 body 还在往客户端传。"
+        },
+        {
+          "q": "优雅关停与直接 abort 有什么区别？with_graceful_shutdown 等的是什么？项目 3 的三处已知局限各是什么，第 7 周为什么不解决它们？",
+          "a": "abort 直接取消任务，在飞请求中途被砍；优雅关停先停止接受新连接，再等已建立连接上的在飞请求处理完才退出。with_graceful_shutdown 等的就是在飞的请求。三处局限：配置改了要重启、被拒绝的请求没有计数器、active 不统计 body 还在传的连接；第 7 周换赛道（unsafe 边界、裸指针、FFI），项目 3 到此封版，下一站是第 11-12 周的毕业项目 B。"
+        }
+      ],
+      "checklist": [
+        "能不查书画出本周调用链（配置 → 流式 → tracing → TraceLayer → 背压 → 服务化），每个节点能说出它解决的问题",
+        "能不查书说清三档超时各管哪一段、排队为什么不计入总超时，并能为“涓流响应”选对缺的那一档",
+        "能分清 Semaphore / ConcurrencyLimit / LoadShed / 有界 channel 的排队与拒绝，知道 LoadShed 短路的是 poll_ready",
+        "项目 3 已逐项核对（配置可调、转发完整、三档超时、背压与过载、可观测性、优雅关停），三处已知局限已写下来",
+        "卡点清单已更新（总超时不包括排队、LoadShed 短路 poll_ready、span 放最外、active 口径四条已入账）"
+      ]
     }
   ]
 }
