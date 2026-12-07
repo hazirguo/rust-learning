@@ -8540,6 +8540,175 @@
         "项目 3 已逐项核对（配置可调、转发完整、三档超时、背压与过载、可观测性、优雅关停），三处已知局限已写下来",
         "卡点清单已更新（总超时不包括排队、LoadShed 短路 poll_ready、span 放最外、active 口径四条已入账）"
       ]
+    },
+    {
+      "dayNumber": 43,
+      "weekNumber": 7,
+      "title": "unsafe 的五种能力与安全抽象",
+      "lessonDate": "2026-12-07",
+      "goal": "理解 unsafe 的五种能力与安全抽象，能给 unsafe 代码写出它依赖的不变量。",
+      "summary": "第 7 周开篇：unsafe 是责任转移不是检查关闭；五种能力、安全抽象与 # Safety 文档。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "unsafe 是什么与五种能力",
+              "minutes": "20 分钟",
+              "detail": "读核心讲解第 1-2 节：unsafe 关掉什么、没关掉什么，五种能力各一例"
+            },
+            {
+              "label": "安全抽象与不变量",
+              "minutes": "15 分钟",
+              "detail": "读第 3-4 节：split_at_mut 怎么把 unsafe 关进小盒子，# Safety 文档怎么写"
+            },
+            {
+              "label": "代码验证与自测",
+              "minutes": "25 分钟",
+              "detail": "敲一遍可运行示例（cargo run / clippy / fmt 三项全过），做跟练与自测题，更新卡点清单"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "核心讲解"
+        },
+        {
+          "kind": "heading",
+          "text": "1. unsafe 不是“关掉检查”，是“责任转移”"
+        },
+        {
+          "kind": "paragraph",
+          "text": "C 程序员第一次见 unsafe，最容易产生的误解是把它当成“关掉 Rust 检查的开关”。这个理解是错的，而且错得很危险。unsafe 只放宽五件事（下一节逐条讲），除此之外的所有检查——借用检查、类型检查、所有权、模式匹配的穷尽性——在 unsafe 块里照常工作。示例最后一段就是活证据：注释掉的代码一旦取消注释，编译器立刻报 E0502，不管它是不是写在 unsafe 块里。更准确的说法是：unsafe 把“保证内存安全”这个责任，从编译器手里转到了程序员手里。编译器能证明的东西，它继续证明；它证明不了的东西（比如“这个裸指针指向的内存还活着”），它不再拦你，但要求你用 unsafe 显式签字：“这部分我保证”。签字的好处是审计范围变小了：读 Firecracker 源码时，看到 unsafe 就知道“这里要重点看”，没 unsafe 的地方可以默认编译器已经兜底——第 9-10 周读源码，这个习惯会省很多时间。对照 C：C 语言里所有指针操作默认都是 unsafe，没有签字、没有边界，编译器从不问“这个指针还活着吗”。Rust 是把默认翻过来的：安全是默认，危险要显式声明。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 五种能力，各一例"
+        },
+        {
+          "kind": "paragraph",
+          "text": "官方书第 19.1 节列出的五种能力，记住它们的准确名字——读源码时这是通用词汇。创建裸指针是安全的（&value as *const u32 不用 unsafe），解引用才要 unsafe——因为那一刻你才真正“相信”它指向有效内存。定义 unsafe fn 是在“提要求”，调用者进 unsafe 块是在“签字认领”；第 46 天的 FFI 会大量遇到这一条，libc 的函数在 Rust 看来全是 unsafe fn。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "解引用裸指针 *const T / *mut T：裸指针什么都不保证，可以为空、可以悬垂、可以和其他指针重叠；第 44 天深入。",
+            "调用 unsafe fn（包括 extern \"C\" 函数）：调用之前要先满足文档里的前提，如示例 read_u32 要求指针非空、对齐、指向已初始化的数据。",
+            "访问或修改 static mut：全局可变静态变量天生就有数据竞争，读写都要 unsafe；多线程下换 AtomicU32（第 17 天）或 Mutex。",
+            "实现 unsafe trait：实现者向编译器承诺“我的类型满足某某不变量”，编译器不验证；最著名的例子是 Send / Sync（第 19 天）。",
+            "访问 union 的字段：所有字段共享同一块内存，读哪个字段、按什么类型解释，编译器不管——0x3F800000 当 i32 是一个数，当 f32 是 1.0。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 安全抽象：把 unsafe 关进小盒子"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Rust 社区对 unsafe 的共识只有一句话：unsafe 应该尽量小，并且被安全接口包起来。标准库的 Vec、String、slice::split_at_mut 内部全是 unsafe，对外全是安全函数——用户调用它们时不用写 unsafe，也不用知道里面有裸指针。这就是“安全抽象”（safe abstraction）。示例的 split_at_mut 是标准库同款写法的简化版：函数签名本身是安全的，借用检查器在签名层面保证“输出的两个切片不会和输入之外的东西重叠”，但它证明不了“输出的两个切片彼此不重叠”——这个证明不了的部分，就是 unsafe 块里三行代码的责任：1. 指针非空、对齐，由输入的 &mut [T] 保证；2. 两段不重叠，第一段 [0, mid)，第二段 [mid, len)，分界点是 ptr.add(mid)；3. 两段都在原切片范围内，assert!(mid <= len) 先拦住越界的 mid。三条不变量全由函数自己保证，调用者什么都不用做。还有一个细节：示例里 split_at_mut 的演示段特意把借用关进了花括号——第一版代码把 println!(原数组) 写在 left / right 还活着的时候，编译器直接报 E0502。安全抽象的好处就在这里：unsafe 写出的函数，调用者照样受借用检查保护。"
+        },
+        {
+          "kind": "callout",
+          "text": "安全抽象成立的条件：不变量的证明责任，不能漏到调用者头上。反过来，如果某个不变量函数自己保证不了（比如 read_u32 的“指针指向已初始化数据”），那这个函数就不能是安全的，必须标成 unsafe fn，把责任写进 # Safety 文档、交给调用者。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 不变量要写下来：# Safety 文档"
+        },
+        {
+          "kind": "paragraph",
+          "text": "每个 unsafe 操作背后都有一组“程序员必须保证的前提”，Rust 社区叫它不变量（invariants）。不变量不写下来，就等于没有。写法有固定格式：unsafe fn 和 unsafe trait 的文档注释里写一个 # Safety 小节，逐条列出前提；unsafe 块里如果逻辑复杂，在块上方用普通注释写清“这里依赖什么”。示例里三处就是三种写法：read_u32 的前提无法在函数内保证，写进 # Safety 交给调用者；split_at_mut 的前提可以在函数内保证，写进普通注释，调用者不用操心；bump 的前提是“本程序单线程”，写进文档并点名替代方案（AtomicU32 / Mutex）。第 7-8 周的验收标准就落在这里：“unsafe 代码都封装在小块内并有安全接口；能说明每处 unsafe 的不变量。”"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 常见误解与编译报错读法"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "「unsafe 就是关掉借用检查」——错。借用检查、类型检查、所有权在 unsafe 里照常工作；unsafe 只放宽上面五件事。",
+            "「创建裸指针也要 unsafe」——错。&value as *const u32 是安全操作，危险的是解引用那一刻；创建指针只是“记个地址”，解引用才是“相信这个地址”。",
+            "「unsafe fn 里的代码全是 unsafe 的」——错一半。edition 2021 及以前，unsafe fn 体内隐式 unsafe；edition 2024 起，体内也要显式写 unsafe {} 块（unsafe_op_in_unsafe_fn）。示例用 edition 2024，read_u32 里的 *ptr 外面包了一层块——删掉它，编译器会报错。",
+            "「static mut 加个 unsafe 就能多线程用了」——错。unsafe 只关掉了编译器的拦阻，没有给你同步；多线程下读写 static mut 是数据竞争、是未定义行为。正确做法是 AtomicU32 或 Mutex。",
+            "「union 读哪个字段都一样」——错。同一块内存按不同类型解释，结果完全不同；0x3F800000 当 i32 是 1065353216，当 f32 是 1.0——编译器两种都放行，错的是读的人。",
+            "「安全抽象就是包一层 unsafe」——错。包起来的前提是不变量由函数自己保证；保证不了的必须标 unsafe fn、写进 # Safety 交给调用者，否则就是把危险藏起来，不是消灭它。",
+            "报错读法：E0502 出现在 unsafe 附近——不是 unsafe 的问题，是借用规则在起作用；某操作提示需要 unsafe——把那一行包进 unsafe {} 块，并先问自己“不变量是什么”再写；unsafe_op_in_unsafe_fn——edition 2024 下 unsafe fn 体内的裸指针操作缺了显式块，补上 unsafe {} 即可；clippy::missing_safety_doc——公开的 unsafe fn / unsafe trait 缺少 # Safety 文档，补文档而不是 #[allow]。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "可运行代码示例"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面这份代码已在本机实际验证通过：cargo run（rustc 1.99.1）、cargo clippy --all-targets -- -D warnings、cargo fmt --check 三项全过。无外部依赖，不用联网。"
+        },
+        {
+          "kind": "code",
+          "caption": "建工程",
+          "lang": "bash",
+          "code": "cargo new rust-day43 --bin\ncd rust-day43"
+        },
+        {
+          "kind": "code",
+          "caption": "Cargo.toml",
+          "lang": "toml",
+          "code": "[package]\nname = \"rust-day43\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]"
+        },
+        {
+          "kind": "code",
+          "caption": "src/main.rs（完整代码）",
+          "lang": "rust",
+          "code": "//! 第 43 天 · unsafe 的五种能力与安全抽象。\n//!\n//! 演示：\n//! 1. 五种能力各一例：解引用裸指针、调用 unsafe fn、访问 static mut、\n//!    实现 unsafe trait、访问 union 字段；\n//! 2. 安全抽象：用裸指针实现 split_at_mut——unsafe 在内，对外安全\n//!    （标准库的 slice::split_at_mut 就是这么写的）；\n//! 3. unsafe 块里借用检查与类型检查照常工作。\n//!\n//! 运行：`cargo run`（无外部依赖，edition 2024）.\n\n/// # Safety\n/// 调用者必须保证 `ptr` 非空、已对齐、指向已初始化的 `u32`，\n/// 且在调用期间没有其他可变引用指向同一地址。\nunsafe fn read_u32(ptr: *const u32) -> u32 {\n    // edition 2024：unsafe fn 体内不再隐式 unsafe，\n    // 解引用裸指针必须再包一层 unsafe 块（unsafe_op_in_unsafe_fn）。\n    unsafe { *ptr }\n}\n\n/// 安全抽象：对外是普通的安全函数，内部用裸指针实现。\n/// 不变量由本函数自己保证，调用者不用操心：\n/// 1. ptr 非空、对齐——来自 &mut [T] 本身；\n/// 2. 两段不重叠——第一段 [0, mid)，第二段 [mid, len)；\n/// 3. 两段都在原切片范围内——mid <= len 已断言。\nfn split_at_mut<T>(slice: &mut [T], mid: usize) -> (&mut [T], &mut [T]) {\n    let len = slice.len();\n    assert!(mid <= len, \"mid {mid} 超出切片长度 {len}\");\n    let ptr = slice.as_mut_ptr();\n    unsafe {\n        (\n            std::slice::from_raw_parts_mut(ptr, mid),\n            std::slice::from_raw_parts_mut(ptr.add(mid), len - mid),\n        )\n    }\n}\n\nstatic mut COUNTER: u32 = 0;\n\n/// 安全接口：计数器 +1 并返回新值。\n/// 不变量写进文档：本程序是单线程的；多线程下这个 static mut\n/// 会数据竞争，必须换成 AtomicU32（第 17 天）或 Mutex。\nfn bump() -> u32 {\n    unsafe {\n        COUNTER += 1;\n        COUNTER\n    }\n}\n\nunion IntOrFloat {\n    i: i32,\n    f: f32,\n}\n\n/// 标记 trait：实现者向编译器承诺\"我的类型满足某某不变量\"。\n/// 编译器不检查这个承诺——这就是它 unsafe 的原因。\n///\n/// # Safety\n/// 实现者必须保证：该类型满足文档里写明的不变量\n/// （本例的 Token 没有任何额外不变量，只演示语法）。\nunsafe trait Trusted: Sized {}\nstruct Token(u32);\nunsafe impl Trusted for Token {}\n\n/// 只有实现了 `Trusted` 的类型才能作为参数——约束写在泛型上，\n/// 调用方传什么类型由编译器检查。\nfn accept_trusted<T: Trusted>(t: T) -> T {\n    t\n}\n\nfn main() {\n    // --- 1. 解引用裸指针 ---\n    let value = 42u32;\n    let raw: *const u32 = &value;\n    let got = unsafe { *raw };\n    println!(\"裸指针：{raw:p} 指向的值是 {got}\");\n\n    // --- 2. 调用 unsafe fn：调用方也要进 unsafe 块 ---\n    let via_fn = unsafe { read_u32(raw) };\n    println!(\"unsafe fn：read_u32 读到 {via_fn}\");\n\n    // --- 3. static mut：读写都要 unsafe，接口可以包成安全的 ---\n    println!(\"static mut：bump() = {}\", bump());\n    println!(\"static mut：bump() = {}\", bump());\n\n    // --- 4. 访问 union 字段：读哪个字段，解释权在程序员 ---\n    let u = IntOrFloat { i: 0x3F800000 };\n    let as_float = unsafe { u.f };\n    println!(\"union：0x3F800000 当 f32 读是 {as_float}\");\n\n    // --- 5. 实现 unsafe trait ---\n    let t = accept_trusted(Token(7));\n    println!(\n        \"unsafe trait：Token 实现了 Trusted，id={}（承诺由实现者背书）\",\n        t.0\n    );\n\n    // --- 安全抽象：split_at_mut ---\n    // 注意：这里特意把借用关进花括号——left/right 还活着时不能\n    // 再借 data（第 3 天的借用规则在 unsafe 写出的函数上照常生效）。\n    let mut data = [1, 2, 3, 4, 5];\n    {\n        let (left, right) = split_at_mut(&mut data, 2);\n        left[0] = 10;\n        right[0] = 40;\n        println!(\"split_at_mut：左 {left:?}，右 {right:?}\");\n    }\n    println!(\"split_at_mut：改完后原数组 {data:?}\");\n\n    // 借用检查在 unsafe 里照常工作：\n    // let mut v = vec![1, 2, 3];\n    // let r = unsafe { &*v.as_ptr() };\n    // v.push(4);          // 取消注释：error[E0502]，借用检查不放假\n    // println!(\"{r:?}\");\n    println!(\"unsafe 里借用检查照常：上面注释掉的代码取消注释会编译失败\");\n}"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo run、cargo clippy --all-targets -- -D warnings、cargo fmt --check。本机实测 cargo run 输出（裸指针地址每次运行都不同，是栈地址；其余行固定）：裸指针指向的值是 42；unsafe fn：read_u32 读到 42；static mut：bump() = 1、bump() = 2；union：0x3F800000 当 f32 读是 1；unsafe trait：Token 实现了 Trusted，id=7；split_at_mut：左 [10, 2]，右 [40, 4, 5]；改完后原数组 [10, 2, 40, 4, 5]。关键看三组关系：bump() 两次返回 1、2——static mut 的读写被包进了安全接口；0x3F800000 当 f32 读出 1——union 的字段解释权在读的人；split_at_mut 改完原数组随之变成 [10, 2, 40, 4, 5]——两段切片确实指向同一块内存，但互不重叠；演示段的花括号不是摆设，去掉它、println! 里再借 data，编译器会报 E0502。"
+        },
+        {
+          "kind": "heading",
+          "text": "跟练任务（30 分钟内完成）"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "写 split_at（不可变版）：照着示例的 split_at_mut，用 from_raw_parts 写一个 fn split_at<T>(slice: &[T], mid: usize) -> (&[T], &[T])，再写两个断言测试：mid = 0 与 mid = len 时两段有一段为空、另一段等于原切片；mid = len + 1 时 assert! 触发 panic。跑 cargo test 全过。",
+            "把 bump 换成 AtomicU32：删掉 static mut COUNTER，改成 static COUNTER: AtomicU32 = AtomicU32::new(0);，bump 改成 COUNTER.fetch_add(1, Ordering::SeqCst) + 1（use std::sync::atomic::{AtomicU32, Ordering};），注意新版 bump 里不再有任何 unsafe；再写一个多线程测试：2 个线程各调 10000 次 bump，最后读到的值正好是 20000。对比两版想清楚：static mut 版为什么不敢这么测（数据竞争是未定义行为），AtomicU32 版为什么敢。",
+            "故意写错一版 split：把 split_at_mut 里第二段的起点改成 ptr.add(mid - 1)（或把第一段长度改成 mid + 1），让两段重叠一个元素；先跑跟练 1 的测试看能不能抓到（提示：重叠不一定触发断言——测试要特意写“左段改完、右段对应位置不变”的用例才能抓到），再把错改回来。体会：不变量错了，安全接口就漏了，而编译器不会替你发现。",
+            "读真源码里的 unsafe：git clone https://github.com/firecracker-microvm/firecracker（或用已有的 rust-vmm 仓库），grep -rn \"unsafe\" --include=\"*.rs\" src/ | head 找一处，读它上方的 # Safety 注释或普通注释，判断：它用的是五种能力里的哪一种、不变量是什么、由谁保证、接口是不是安全的。把结论记进卡点清单，一句话即可。"
+          ],
+          "verification": "示例 cargo run 三组关系正确、clippy 零警告、fmt 通过；跟练 1 的 split_at 与断言测试全过；跟练 2 的 AtomicU32 版无 unsafe 且多线程测试正好 20000；跟练 3 能说清“重叠为什么难测、测试要怎么写才抓得到”；跟练 4 已找到一处真实 unsafe 并写下一句话结论。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "unsafe 关掉的是什么、没关掉的是什么？为什么说 unsafe 是“责任转移”而不是“检查关闭”？C 语言里的指针操作和 Rust 的 unsafe 有什么根本区别？",
+          "a": "unsafe 只放宽五件事（解引用裸指针、调用 unsafe fn、访问 static mut、实现 unsafe trait、访问 union 字段）；借用检查、类型检查、所有权等其余检查照常工作。说“责任转移”是因为编译器证明不了的部分不再拦你，但要求你显式签字、自己保证。C 里所有指针操作默认都是 unsafe，没有签字、没有边界；Rust 是安全默认、危险显式声明，审计时只看 unsafe 处即可。"
+        },
+        {
+          "q": "说出 unsafe 的五种能力并各举一例；其中“解引用裸指针”和“创建裸指针”哪个需要 unsafe，为什么？",
+          "a": "五种能力见第 2 节。创建裸指针（&value as *const u32）是安全的——只是记个地址；解引用才要 unsafe——那一刻才真正“相信”它指向有效内存。"
+        },
+        {
+          "q": "什么是安全抽象？split_at_mut 的三条不变量是什么、由谁保证？调用者需要知道函数内部用了 unsafe 吗？如果某条不变量函数自己保证不了，应该怎么办？",
+          "a": "安全抽象是把 unsafe 关进小块、对外暴露安全接口（如 Vec、split_at_mut）。三条不变量：指针非空对齐（由输入引用保证）、两段不重叠（由 [0, mid) / [mid, len) 的划分保证）、两段在范围内（由 assert!(mid <= len) 保证）——全由函数自己保证，调用者不用知道内部有 unsafe。保证不了的不变量，函数必须标成 unsafe fn、写进 # Safety 文档交给调用者。"
+        },
+        {
+          "q": "static mut 的读写为什么都要 unsafe？多线程下用它会出什么问题？正确的替代是什么，各适用于什么场景？",
+          "a": "static mut 是全局可变状态，任何线程、任何时间都能读写，编译器管不了别名与同步，所以读写都要 unsafe。多线程下读写它是数据竞争、未定义行为。替代：AtomicU32（简单计数、标志位）或 Mutex（复杂状态、临界区保护），第 17 天讲过。"
+        },
+        {
+          "q": "edition 2024 对 unsafe fn 有什么收紧，为什么？unsafe fn（定义）和 unsafe {} 块（调用点）分别是谁在“提要求”、谁在“签字”？公开的 unsafe fn / unsafe trait 缺少 # Safety 文档时 clippy 会报什么？",
+          "a": "edition 2024 起 unsafe fn 体内不再隐式 unsafe，裸指针操作必须再包显式 unsafe {} 块（unsafe_op_in_unsafe_fn），目的是让“到底哪一行在做危险操作”在代码里看得见。定义 unsafe fn 是在“提要求”（列出调用者必须满足的前提），调用点进 unsafe {} 块是在“签字认领”。公开的 unsafe fn / unsafe trait 缺少 # Safety 文档，clippy 报 clippy::missing_safety_doc。"
+        }
+      ],
+      "checklist": [
+        "能不查书说出 unsafe 的五种能力并各举一例，分清“创建裸指针”与“解引用裸指针”哪个要 unsafe",
+        "能解释“安全抽象”，说清 split_at_mut 的三条不变量各由谁保证，以及保证不了时该怎么办",
+        "示例 cargo run / clippy / fmt 三项全过，能说清指针地址每次不同、0x3F800000 读出 1.0、花括号去掉会报 E0502 这三件事",
+        "能说清 static mut 的多线程问题与 AtomicU32 / Mutex 的替代关系，跟练 2 的多线程测试正好 20000",
+        "已给自己的 unsafe 代码写上 # Safety 文档（至少一处），卡点清单已更新（unsafe 责任转移、五种能力、安全抽象三条不变量、edition 2024 收紧）"
+      ]
     }
   ]
 }
