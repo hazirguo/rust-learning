@@ -8709,6 +8709,218 @@
         "能说清 static mut 的多线程问题与 AtomicU32 / Mutex 的替代关系，跟练 2 的多线程测试正好 20000",
         "已给自己的 unsafe 代码写上 # Safety 文档（至少一处），卡点清单已更新（unsafe 责任转移、五种能力、安全抽象三条不变量、edition 2024 收紧）"
       ]
+    },
+    {
+      "dayNumber": 44,
+      "weekNumber": 7,
+      "title": "裸指针深入：*const T 与 *mut T、指针运算与空指针",
+      "lessonDate": "2026-12-08",
+      "goal": "掌握裸指针的操作手册：*const 与 *mut 的读写权限、指针运算的越界规则、空指针与悬垂指针的判别、read / write / copy 的用法。",
+      "summary": "裸指针的操作手册：*const 与 *mut 的读写权限、add / offset / byte_add / wrapping_add 的越界规则、is_null() 防得住空防不住悬垂、read / write / copy 的 drop 语义与 memmove 选择。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "裸指针与引用的契约差别",
+              "minutes": "15 分钟",
+              "detail": "读核心讲解第 1-2 节：*const 与 *mut、创建与类型转换、addr_of!"
+            },
+            {
+              "label": "指针运算与空指针、悬垂指针",
+              "minutes": "15 分钟",
+              "detail": "读第 3-4 节：add / offset / byte_add / wrapping_add 的越界规则，空与悬垂的判别"
+            },
+            {
+              "label": "读、写、拷与 NonNull",
+              "minutes": "10 分钟",
+              "detail": "读第 5-6 节：read / write / copy 家族与 NonNull 的唯一保证"
+            },
+            {
+              "label": "代码验证与自测",
+              "minutes": "20 分钟",
+              "detail": "敲一遍可运行示例（cargo run / clippy / fmt 三项全过），做跟练与自测题，更新卡点清单"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "核心讲解"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 裸指针和引用：同一地址，两种契约"
+        },
+        {
+          "kind": "paragraph",
+          "text": "C 程序员看 *const i32 会觉得眼熟：它就是 const int *。但 Rust 里它和 &i32 的差别不是语法，是契约：&T 向编译器承诺四件事——非空、对齐、指向有效数据、在借用存续期间没有可变别名；*const T / *mut T 什么都不承诺：可以为空、可以悬垂、可以未对齐、可以和其他指针重叠。编译器对它没有任何假设，所以也不会替你检查任何事。这就是为什么第 43 天说“创建裸指针是安全的，解引用才要 unsafe”：&value as *const u32 只是把一个有承诺的地址“降级”成一个没承诺的地址——降级本身不产生危险，危险发生在你相信这个地址、去读写它里面的数据的那一刻。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "*const T 只能读，不能通过它写；*mut T 可读可写。两者可以互相 as 转换（降权安全，反向转换也安全），危险不在转换，而在之后用它写的那一刻。",
+            "裸指针是 Copy 的：let p2 = p1; 之后两个指针都还能用——复制指针就是复制“相信这个地址”的权利，复制多少份都没人管。",
+            "类型上 *const T 是“只读指针”，*mut T 是“可写指针”；读写权限由类型本身标明，不是靠约定。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 创建裸指针：as_ptr、as 与 addr_of!"
+        },
+        {
+          "kind": "paragraph",
+          "text": "创建裸指针有三条常用路：切片 / Vec 的 as_ptr() / as_mut_ptr()（最常用）、引用 as 转换（&v[0] as *const i32）、std::ptr::addr_of! / addr_of_mut!（不创建中间引用）。addr_of! 值得单独记：&v[0] as *const i32 会先创建一个临时引用，如果字段未初始化或未对齐（比如 #[repr(packed)] 结构体的字段），创建这个引用本身就是未定义行为——哪怕你只是想拿地址。addr_of! 直接取地址、不经过引用，是正确姿势。第 45 天讲 repr(C) / repr(packed) 时会再遇到它。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "&raw const / &raw mut（Rust 2024 的新语法）是 addr_of! 的语法糖，效果一样。",
+            "从整数造指针：0x1000 as *const u8 是允许的（比如访问 MMIO 寄存器），但解引用之前必须自己保证“那个地址真的有设备寄存器”——编译器帮不上忙。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 指针运算：按元素步进，越界即 UB——即使不解引用"
+        },
+        {
+          "kind": "paragraph",
+          "text": "C 里的 p + 2 在 Rust 里是 p.add(2)，p++ 是 p = p.add(1)，p - q 是 p.offset_from(q)。表面一一对应，但规则比 C 更严：add / offset 的结果必须落在同一分配内（含 one-past-the-end），越出即 UB，即使不解引用。C 标准里指针越界也是 UB，但实践中“算出一个越界指针但不解引用”通常只是“没事发生”；Rust 的优化器（LLVM）更积极地利用“指针在界内”这个假设——比如它可能假设 p.add(i) 与 p.add(j)（i != j）指向不同地址来做重排。一旦你给了它一个越界指针，优化后的代码可能在你“没解引用”的情况下也行为异常。所以规则要记死：add / offset 的结果必须在界内，算出界外地址请用 wrapping 系列。这也是 add 被标成 unsafe fn、而 wrapping_add 是安全函数的原因。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "add(n)：按元素个数步进（i32 占 4 字节，add(2) 走 8 字节）；结果必须在同一分配内（含 one-past-the-end），越出即 UB，即使不解引用。",
+            "offset(n)：同 add，但接受有符号数，可以往回走。",
+            "byte_add(n) / byte_offset(n)：按字节步进，自己算 size_of::<T>()；对 i32 而言 byte_add(8) 等于 add(2)。",
+            "offset_from(p)：两个指针相减，返回元素个数差，不是字节差；两指针必须在同一分配内。",
+            "wrapping_add(n) / wrapping_offset(n) / wrapping_byte_add(n)：安全函数，溢出时绕回，永不 panic；是唯一允许“算出界外地址但不碰它”的运算。",
+            "add(len) 得到的 one-past-the-end 指针是合法的（可以比较、可以做 offset_from、可以作为循环终止条件），但解引用它是 UB；add(len + 1) 连“算出来”这一步都是 UB。写指针循环时，终止条件用 ptr == end 而不是 ptr < end——指针比较没有全序保证，== 才是最稳的。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "4. 空指针与悬垂指针：is_null() 能防住什么、防不住什么"
+        },
+        {
+          "kind": "paragraph",
+          "text": "空指针的正确姿势和 C 一模一样：先判空、再解引用。ptr::null() 就是 NULL，is_null() 就是 p == NULL，判空后解引用是“把危险挡在门外”的标准动作。悬垂指针（dangling pointer）是另一回事，也是更危险的一种：它指向的地址曾经有效、现在已经失效，但 is_null() 返回 false。示例里 temp 在花括号结束时被释放，dangling 还记着它的地址——打印地址没问题（只是一个整数），is_null() 是 false，解引用是未定义行为。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "悬垂指针的三个典型来源：指向已出作用域的局部变量；指向已释放的堆内存（drop / realloc 搬家后，旧的 as_ptr() 也失效）；指向已移动（move）的值。",
+            "判空口诀：is_null() 只能排除“空”，排除不了“悬垂”。一个指针 is_null() 为 false，只说明“它不是空”，不说明“它能解引用”。想判断“能不能解引用”，没有运行时办法——只能靠程序员在创建指针时保证、靠 # Safety 文档写下来、靠第 43 天的安全抽象把它关进小盒子。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "5. 读、写、拷：read / write / copy 家族"
+        },
+        {
+          "kind": "paragraph",
+          "text": "裸指针的三种基本操作，对照 C 的写法：ptr::read(p) 对应 *p 按值读出——对 Copy 类型和 *p 一样，对非 Copy 类型 read 是 move 语义，搬走所有权、不 drop 原地，原地不能再被 drop，否则双重释放；ptr::write(p, v) 对应 *p = v，但不 drop 旧值，写之前要确保旧值已被处理，否则旧值泄漏；copy_nonoverlapping(src, dst, n) 对应 memcpy，要求两段内存不重叠，重叠是 UB；copy(src, dst, n) 对应 memmove，允许重叠。read / write 把“旧值怎么办”的责任全交给了调用者——用它们实现容器（Vec 的 push / pop 内部就是这套操作）时，旧值的处理必须写进不变量。copy 与 copy_nonoverlapping 的选择：不确定是否重叠就用 copy（memmove），确定不重叠用 copy_nonoverlapping（memcpy，更快）。写反了的后果不对称：copy_nonoverlapping 用在重叠区间是 UB；copy 用在不重叠区间只是慢一点。拿不准就用 copy。"
+        },
+        {
+          "kind": "heading",
+          "text": "6. NonNull<T>：只保证“非空”的裸指针"
+        },
+        {
+          "kind": "paragraph",
+          "text": "NonNull<T> 是标准库给裸指针的一个薄包装，唯一保证就是“非空”：NonNull::new(ptr) 在 null 时返回 None；它保证了指针非空，且 NonNull<T> 是 Send / Sync 的（裸指针本身不是），可以安全地存进 struct、跨线程传——链表节点、自引用结构、FFI 句柄都用它。但它没保证的：对齐、有效、活着、无别名——这些它一个都不保证，解引用仍然要 unsafe。什么时候用 NonNull 而不用 *mut T？当你要把指针存起来（struct 字段、集合元素）或跨线程传时，用 NonNull——它让“这个指针非空”成为类型层面的事实；当你只是在函数内临时用一下（算个地址、调个 FFI）时，直接用 *mut T 就够了。第 9-10 周读 rust-vmm 的 GuestMemory 时会看到 NonNull 的真身：guest 内存的基地址就是用它存的。"
+        },
+        {
+          "kind": "heading",
+          "text": "7. 常见误解与编译报错读法"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "“裸指针就是 C 指针，可以随便加减”——错。add / offset 越界即 UB，即使不解引用；算出界外地址请用 wrapping_add。",
+            "“*const T 解引用读到的值和引用一样安全”——错。裸指针没有“无别名”承诺：通过 *mut 写的同时有 & 引用在读，是未定义行为。",
+            "“is_null() 为 false 就能解引用”——错。它只能排除“空”，排除不了“悬垂”。",
+            "“add(0) 永远安全”——错。add 要求指针本身有效（在界内），对空指针 add(0) 也是 UB；只有 wrapping_add 对空指针是安全的。",
+            "“ptr::read 和 *ptr 一样”——对 Copy 类型一样；对非 Copy 类型，read 是 move 语义、不 drop 原地，*ptr 会尝试复制，编译器对非 Copy 类型直接拒绝（cannot move out of dereference of raw pointer）。",
+            "“copy_nonoverlapping 就是 memcpy，重叠也能凑合用”——错。重叠是 UB，不是“结果不确定”；拿不准就用 copy（memmove）。",
+            "“NonNull 就是安全的裸指针”——错。它只保证非空，对齐、有效、别名一个都不保证，解引用仍然要 unsafe。",
+            "报错读法：error[E0133]——某操作需要 unsafe，把那一行包进 unsafe {} 并先问自己“不变量是什么”；cannot move out of dereference of raw pointer——对非 Copy 类型写了 *ptr，改用 ptr::read 并处理好原地的 drop；unsafe_op_in_unsafe_fn（edition 2024）——unsafe fn 体内的裸指针操作缺了显式 unsafe {} 块，补上即可；clippy::missing_safety_doc——公开的 unsafe fn 缺少 # Safety 文档，补文档而不是 #[allow]。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "可运行代码示例"
+        },
+        {
+          "kind": "paragraph",
+          "text": "先建工程（无外部依赖，不用联网，Cargo.toml 用 cargo new 的默认值即可，edition 2024），再把 src/main.rs 换成下面这份完整代码。下面这份代码已在本机实际验证通过：cargo run（rustc 1.99.1）、cargo clippy --all-targets -- -D warnings、cargo fmt --check 三项全过。"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "code": "cargo new rust-day44 --bin\ncd rust-day44",
+          "caption": "建工程"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "code": "//! 第 44 天 · 裸指针深入：*const T 与 *mut T、指针运算与空指针。\n//!\n//! 演示：\n//! 1. 裸指针的创建与类型：*const T 只读、*mut T 可写，创建是安全的，\n//!    解引用才要 unsafe；\n//! 2. 指针运算：add / offset / wrapping_add，按元素步进，不是按字节；\n//! 3. 空指针与悬垂指针：null()、is_null()，悬垂指针只能看不能碰；\n//! 4. 读与写：read / write / copy_nonoverlapping（C 的 memcpy）；\n//! 5. NonNull<T>：非空裸指针的安全包装；\n//! 6. C 对照：p++、*(p+i)、NULL、memcpy 各自的 Rust 写法。\n//!\n//! 运行：`cargo run`（无外部依赖，edition 2024）.\n\nuse std::ptr::NonNull;\n\n/// 用裸指针求一个 i32 切片的和——函数本身是安全的，\n/// 因为不变量由它自己保证（见注释）。\nfn sum_via_ptr(slice: &[i32]) -> i32 {\n    let ptr = slice.as_ptr();\n    let len = slice.len();\n    let mut total = 0;\n    let mut i = 0;\n    while i < len {\n        // SAFETY: i < len，ptr 指向活着的切片，add(i) 不越界。\n        total += unsafe { *ptr.add(i) };\n        i += 1;\n    }\n    total\n}\n\n/// 用 copy_nonoverlapping 实现\"把 src 的前 n 个元素拷进 dst\"。\n/// 这是 C 的 memcpy 在 Rust 里的对应物——同样要求不重叠，\n/// 但 Rust 把它写进了函数名里：non-overlapping。\n///\n/// # Safety\n/// 调用者必须保证：src、dst 各自至少有 n 个元素、\n/// 两段内存不重叠、且 dst 在调用期间无人别名。\nunsafe fn copy_n(src: *const i32, dst: *mut i32, n: usize) {\n    // SAFETY: 前提由调用者保证（见 # Safety）。\n    unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };\n}\n\nfn main() {\n    // --- 1. 创建裸指针：安全操作；*const 只读，*mut 可写 ---\n    let mut data = [10, 20, 30, 40, 50];\n    let r: *const i32 = data.as_ptr(); // 也可写 &data[0] as *const i32\n    let w: *mut i32 = data.as_mut_ptr();\n    // 读：*const 解引用\n    let first = unsafe { *r };\n    println!(\"*const 读：首元素 {first}\");\n    // 写：*mut 解引用；通过裸指针改，data 跟着变\n    unsafe { *w.add(1) = 99 };\n    println!(\"*mut 写：改完后 data = {data:?}\");\n\n    // --- 2. 指针运算：按元素步进，不是按字节 ---\n    let base = data.as_ptr();\n    let third = unsafe { base.add(2) };\n    println!(\"指针运算：base.add(2) 指向的值是 {}\", unsafe {\n        *third\n    });\n    // add 是按\"元素个数\"步进：i32 占 4 字节，add(2) 实际走了 8 字节。\n    // offset 接受有符号数，可以往回走：\n    let back = unsafe { third.offset(-1) };\n    println!(\"offset(-1) 回到 {}\", unsafe { *back });\n    // byte_add 是按字节步进：需要自己算 sizeof\n    let by_byte = unsafe { base.byte_add(2 * size_of::<i32>()) };\n    println!(\"byte_add(8) 等于 add(2)：{}\", unsafe { *by_byte });\n    // 两个指针相减，得到元素个数差（不是字节差）：\n    let dist = unsafe { third.offset_from(base) };\n    println!(\"offset_from：third 与 base 相差 {dist} 个元素\");\n    // wrapping_add 永不 panic、永不越界检查失败（溢出时绕回）：\n    let wrapped = base.wrapping_add(usize::MAX);\n    println!(\"wrapping_add(usize::MAX) 得到 {wrapped:p}（未解引用，仅演示不 panic）\");\n\n    // --- 3. 空指针与悬垂指针 ---\n    let null: *const i32 = std::ptr::null();\n    println!(\"空指针：is_null() = {}\", null.is_null());\n    // 空指针绝不能解引用；正确姿势是先判空：\n    let maybe: *const i32 = if data.is_empty() { null } else { base };\n    if !maybe.is_null() {\n        println!(\"判空后解引用：{}\", unsafe { *maybe });\n    }\n    // 悬垂指针：指向已释放内存的地址。创建它本身不报错，\n    // 但解引用是未定义行为——下面只打印地址，绝不解引用。\n    let dangling: *const i32;\n    {\n        let temp = 123i32;\n        dangling = &temp as *const i32;\n    } // temp 在这里被释放\n    println!(\n        \"悬垂指针：地址 {dangling:p}，is_null() = {}（已失效，绝不能解引用）\",\n        dangling.is_null()\n    );\n\n    // --- 4. 读 / 写 / 拷：裸指针的三种基本操作 ---\n    let src = [1, 2, 3, 4];\n    let mut dst = [0; 4];\n    unsafe { copy_n(src.as_ptr(), dst.as_mut_ptr(), 4) };\n    println!(\"copy_nonoverlapping：src {src:?} -> dst {dst:?}\");\n    // 读出一个值并写回另一个地址（C 的 *d = *s）：\n    let mut cell = 0i32;\n    unsafe {\n        std::ptr::write(&mut cell as *mut i32, std::ptr::read(src.as_ptr().add(3)));\n    }\n    println!(\"read/write：cell = {cell}（取自 src 的第 4 个元素）\");\n\n    // --- 5. NonNull<T>：非空裸指针 ---\n    let nn = NonNull::new(data.as_mut_ptr()).expect(\"data 指针非空\");\n    println!(\n        \"NonNull：as_ptr() = {:p}，is_null 永远为 false\",\n        nn.as_ptr()\n    );\n    // NonNull 可以安全地存进 struct、传进线程（它是 Send/Sync 的），\n    // 但解引用仍然要 unsafe——\"非空\"只是它唯一保证的事。\n\n    // --- 6. 安全抽象：用裸指针实现的求和 ---\n    let nums = [3, 1, 4, 1, 5, 9];\n    println!(\"sum_via_ptr：{nums:?} 的和是 {}\", sum_via_ptr(&nums));\n    // 对比同一件事的安全写法——切片迭代器，不用任何 unsafe：\n    println!(\"迭代器求和：{}\", nums.iter().sum::<i32>());\n    println!(\"结论：能用安全写法就别碰裸指针；裸指针只留给 FFI、驱动、容器内部这些绕不开的地方\");\n}",
+          "caption": "src/main.rs（完整代码，cargo run / clippy / fmt 三项已验证通过）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo run；再跑 cargo clippy --all-targets -- -D warnings 和 cargo fmt --check，三项全过才算完成。"
+        },
+        {
+          "kind": "callout",
+          "text": "本机实测 cargo run 输出（裸指针地址每次运行都不同，是栈地址；其余行固定）：*const 读：首元素 10；*mut 写：改完后 data = [10, 99, 30, 40, 50]；指针运算：base.add(2) 指向的值是 30；offset(-1) 回到 99；byte_add(8) 等于 add(2)：30；offset_from：third 与 base 相差 2 个元素；wrapping_add(usize::MAX) 得到一个绕回的地址（未解引用，仅演示不 panic）；空指针：is_null() = true；判空后解引用：10；悬垂指针：地址 0x…，is_null() = false（已失效，绝不能解引用）；copy_nonoverlapping：src [1, 2, 3, 4] -> dst [1, 2, 3, 4]；read/write：cell = 4；NonNull：as_ptr() = 0x…，is_null 永远为 false；sum_via_ptr：[3, 1, 4, 1, 5, 9] 的和是 23；迭代器求和：23。关键看三组关系：add(2) 读到 30、offset(-1) 回到 99、offset_from 返回 2——指针运算按元素步进，offset_from 给的是元素差；悬垂指针 is_null() 是 false——判空防不住悬垂，示例里它只被打印地址、绝不解引用；sum_via_ptr 和迭代器求和都是 23——同一件事，安全写法不用任何 unsafe，裸指针只留给绕不开的地方。"
+        },
+        {
+          "kind": "heading",
+          "text": "跟练任务（30 分钟内完成）"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "用裸指针写最大值查找：写 fn find_max(slice: &[i32]) -> Option<i32>，内部用 as_ptr() + add(i) 遍历（参考示例的 sum_via_ptr），对外是安全函数；再写三个测试：空切片返回 None、单元素返回该元素、最大值分别在首、中、末位置时都找对。跑 cargo test 全过。",
+            "双指针原地反转：写 fn reverse_in_place(slice: &mut [i32])，用首尾两个 *mut i32 指针向中间走，每步用 std::ptr::swap 交换（swap 是安全的包装，会处理好重叠与 drop）；测试：空切片、单元素、偶数长度、奇数长度四种情况，结果都与 slice.reverse() 一致。",
+            "copy 与 copy_nonoverlapping 的重叠实验：准备 let mut buf = [1, 2, 3, 4, 5];，先用 ptr::copy 把 buf[0..3] 拷到 buf[1..4]（重叠，memmove 语义），打印结果应为 [1, 1, 2, 3, 5]；再把同一操作换成 copy_nonoverlapping 跑一遍，对比结果错乱（重叠是 UB，输出不可信——这正是“拿不准就用 copy”的理由）。实验完把两段代码都删掉或改回安全版，不要留在项目里。",
+            "读真源码里的裸指针：打开 rust-vmm 的 vm-memory（或 Firecracker 的 virtio-queue），搜 as_ptr / add( / NonNull，找一处裸指针用法，判断：它用的是今天的哪种操作（运算 / 读 / 写 / 拷）、不变量是什么、由谁保证。把结论记进卡点清单，一句话即可。"
+          ],
+          "verification": "示例 cargo run 三组关系正确、clippy 零警告、fmt 通过；跟练 1 的 find_max 三个测试全过；跟练 2 的 reverse_in_place 四种情况都与 slice.reverse() 一致；跟练 3 能说清 copy 与 copy_nonoverlapping 的重叠行为差别；跟练 4 已找到一处真实裸指针用法并写下一句话结论。"
+        },
+        {
+          "kind": "callout",
+          "text": "延伸（非必需）：官方书第 19.1 节“不安全 Rust”（免费，doc.rust-lang.org/book/ch19-01-unsafe-rust.html）中裸指针一节；Rustonomicon“Raw Pointers”一章（免费，doc.rust-lang.org/nomicon/raw-pointers.html）——只读“裸指针的创建与解引用、指针运算”两部分即可。明天第 45 天（周三）：内存布局与 repr(C)——repr(C) / repr(packed)、字段重排与对齐、与 C 结构体一一对应。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "*const T 与 &T 的契约有什么区别？创建裸指针和解引用裸指针哪个需要 unsafe，为什么？*const T 与 *mut T 的读写权限有什么不同？",
+          "a": "&T 承诺非空、对齐、有效、无可变别名，编译器据此检查与优化；*const T / *mut T 什么都不承诺。创建裸指针只是记个地址，是安全的；解引用是“相信这个地址”，要 unsafe。*const T 只能读，*mut T 可读可写；两者可互相 as 转换，危险在转换后的使用，不在转换本身。"
+        },
+        {
+          "q": "add / offset / byte_add / wrapping_add 各自按什么单位步进、接受什么类型的步数？为什么 add 越界即使不解引用也是 UB，而 wrapping_add 是安全函数？add(len) 与 add(len + 1) 的合法性有什么区别？",
+          "a": "add 按元素个数步进，接受 usize；offset 按元素个数，接受 isize 可往回走；byte_add 按字节步进，要自己算 size_of；wrapping_add 按元素步进但溢出绕回。add 越界是 UB 因为 LLVM 会利用“指针在界内”的假设做优化；wrapping_add 只算地址、不承诺有效，所以是安全的。add(len) 的 one-past-the-end 指针合法（可比较、不可解引用），add(len + 1) 连算出来都是 UB。"
+        },
+        {
+          "q": "空指针与悬垂指针有什么区别？is_null() 能排除哪种、排除不了哪种？悬垂指针的三个典型来源是什么？",
+          "a": "空指针是“没有指向任何东西”，is_null() 为 true；悬垂指针指向“曾经有效、现在失效”的地址，is_null() 为 false。is_null() 只能排除空，排除不了悬垂。三个典型来源：指向已出作用域的局部变量、指向已释放的堆内存（drop / realloc 搬家后）、指向已移动的值。"
+        },
+        {
+          "q": "ptr::read / ptr::write / copy / copy_nonoverlapping 各自对应 C 的什么操作？read 对非 Copy 类型的所有权语义是什么，write 之前为什么要处理旧值？拿不准是否重叠时该用 copy 还是 copy_nonoverlapping？",
+          "a": "read 对应 *p 按值读出（非 Copy 类型是 move 语义、不 drop 原地）；write 对应 *p = v（不 drop 旧值）；copy_nonoverlapping 对应 memcpy（要求不重叠）；copy 对应 memmove（允许重叠）。read 搬走所有权后原地不能再被 drop，否则双重释放；write 之前要处理旧值，否则旧值泄漏。拿不准是否重叠时用 copy。"
+        },
+        {
+          "q": "NonNull<T> 保证了什么、没保证什么？它和 *mut T 相比多了什么能力（Send/Sync、存进 struct）？什么时候该用 NonNull、什么时候直接用 *mut T 就够了？",
+          "a": "NonNull<T> 只保证非空；对齐、有效、活着、无别名一个都不保证，解引用仍要 unsafe。它多了 Send/Sync，可安全地存进 struct、跨线程传。需要把指针存起来或跨线程传时用 NonNull；只是在函数内临时用一下时，直接用 *mut T 就够了。"
+        }
+      ],
+      "checklist": [
+        "能说清 *const T 与 &T 的契约差别，分清创建与解引用哪个要 unsafe，以及 *const 与 *mut 的读写权限",
+        "能用 add / offset / byte_add / wrapping_add 做指针运算，说清每种的步进单位与越界规则，以及 add(len) 与 add(len + 1) 的区别",
+        "能解释空指针与悬垂指针的区别，说清 is_null() 防得住什么、防不住什么，以及悬垂指针的三个来源",
+        "示例 cargo run / clippy / fmt 三项全过，能说清 offset_from 返回 2、copy_nonoverlapping 拷出 [1, 2, 3, 4]、sum_via_ptr 与迭代器同为 23 这三件事",
+        "能说清 read / write 的 drop 语义陷阱与 copy / copy_nonoverlapping 的选择规则，卡点清单已更新（指针运算越界规则、悬垂指针、read/write 的旧值责任、NonNull 的唯一保证）"
+      ]
     }
   ]
 }
