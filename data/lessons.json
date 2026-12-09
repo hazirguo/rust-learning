@@ -8921,6 +8921,194 @@
         "示例 cargo run / clippy / fmt 三项全过，能说清 offset_from 返回 2、copy_nonoverlapping 拷出 [1, 2, 3, 4]、sum_via_ptr 与迭代器同为 23 这三件事",
         "能说清 read / write 的 drop 语义陷阱与 copy / copy_nonoverlapping 的选择规则，卡点清单已更新（指针运算越界规则、悬垂指针、read/write 的旧值责任、NonNull 的唯一保证）"
       ]
+    },
+    {
+      "dayNumber": 45,
+      "weekNumber": 7,
+      "title": "内存布局与 repr(C)：对齐、填充与 packed",
+      "lessonDate": "2026-12-09",
+      "goal": "说清默认布局为什么不保证、repr(C) 如何按 C 规则定死字段顺序与填充、packed 的未对齐代价，并能用 size_of / align_of / offset_of! 量出任何结构体的布局。",
+      "summary": "布局是契约：默认 repr(Rust) 可重排不可假设，repr(C) 按声明顺序加对齐填充（示例 24 字节），packed 去填充但字段未对齐（10 字节），virtio 描述符同款 repr(C) 正好 16 字节无填充。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "默认布局与对齐填充",
+              "minutes": "15 分钟",
+              "detail": "读核心讲解第 1-2 节：repr(Rust) 可重排、对齐与填充的计算规则"
+            },
+            {
+              "label": "repr(C) 与 packed",
+              "minutes": "15 分钟",
+              "detail": "读第 3-4 节：C 布局的偏移怎么算，packed 为什么不能取字段引用"
+            },
+            {
+              "label": "其他 repr 与误解",
+              "minutes": "10 分钟",
+              "detail": "读第 5-6 节：transparent / align / 整数枚举，字节序与填充字节两个坑"
+            },
+            {
+              "label": "代码验证与自测",
+              "minutes": "20 分钟",
+              "detail": "敲一遍可运行示例（cargo run / clippy / fmt 三项全过），做跟练与自测题，更新卡点清单"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "核心讲解"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 默认布局不保证：编译器有权重排字段"
+        },
+        {
+          "kind": "paragraph",
+          "text": "C 程序员的肌肉记忆是：结构体字段按声明顺序排，偏移可以手算，sizeof 可以预测。Rust 默认不给你这个保证。没有标注的结构体是 repr(Rust)：编译器可以重排字段顺序、可以自由安排填充，甚至同一份代码换个编译器版本布局都可能变。示例里 RustLayout（u8、u64、u8）实测 size = 16、align = 8——编译器把两个 u8 挪到一起，省掉了一份填充；如果按 C 规则排，它应该是 24。16 这个数字只是本次编译的观察结果，不是承诺，下次编译可能不同，代码里绝不能依赖它。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "为什么要这样设计？因为绝大多数结构体只在进程内部用，布局对外不可见，编译器重排能省内存、提缓存命中率，这是免费的优化。只有当布局要跨越边界——传给 C 代码、写进共享内存、映射设备寄存器、按协议落盘——布局才变成契约，必须显式钉死。钉死的工具就是 repr 属性，今天的主角。判断标准一句话：布局只给自己看，用默认；布局要给别人看（内核、设备、C 库、文件格式），必须 repr。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 对齐与填充：和 C 完全同一套规则"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "每个类型有对齐要求 align：u8 是 1，u16 是 2，u32 是 4，u64 和指针在 64 位平台是 8。类型的地址必须是 align 的整数倍，CPU 按对齐地址读写最高效，部分架构上未对齐访问直接 fault。",
+            "结构体里每个字段的偏移要向上取整到该字段的 align，不够的地方填填充字节（padding）。CLayout 中 a 在偏移 0，b 需要 8 对齐，所以偏移 1-7 是 7 字节填充，b 在偏移 8；c 在偏移 16。",
+            "结构体的 align 等于最大字段的 align，size 向上取整到 align 的整数倍（尾填充），这样结构体数组里每个元素都满足对齐。CLayout 的 c 占偏移 16，size 取整到 24，尾部 7 字节是填充。",
+            "手算口诀：偏移逐个对齐、size 最后对齐。字段按 align 从大到小排，填充最少——这正是编译器对 repr(Rust) 做的重排，也是你手写 repr(C) 时该自己做的排序。",
+            "量布局的三个工具：size_of::<T>() 是 sizeof，align_of::<T>() 是 alignof，offset_of!(T, field) 是 offsetof（Rust 1.77 起稳定）。读源码时看到这三个，就知道作者在核对布局契约。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. repr(C)：把 C 的布局规则写进类型"
+        },
+        {
+          "kind": "paragraph",
+          "text": "#[repr(C)] 的承诺是：字段按声明顺序排，对齐与填充按目标平台的 C ABI 规则。于是 Rust 的 repr(C) 结构体和同字段的 C struct 逐字节一致，可以直接传给 C 函数、放进内核与用户态共享的内存、映射成 virtio 描述符环。示例的 VirtqDesc（u64 addr、u32 len、u16 flags、u16 next）就是 virtio 描述符的形状：偏移 0/8/12/14，size 正好 16、零填充——字段顺序是协议设计者特意排的，让描述符环里每个描述符紧凑对齐。第 9-10 周读 virtio-queue 时，你会看到满屏 repr(C) 加 offset 断言，原因就在这里。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "两个常被忽略的细节。其一，repr(C) 只定布局，不定字节序：x86_64 是小端，协议若要求大端或固定小端，字段读写还要做 to_le / from_le 转换，repr 帮不上忙。其二，填充字节的内容未初始化：把含填充的 repr(C) 结构体整块 memcmp、整块发到网络或写进文件，等于把未初始化内存泄漏出去，还可能让两次比较结果不一致。示例里敢整块拷贝 VirtqDesc，前提正是它零填充、16 字节全是字段；有填充时要逐字段序列化，或先把整块内存清零再填字段。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. packed：去掉填充，代价是未对齐"
+        },
+        {
+          "kind": "paragraph",
+          "text": "#[repr(C, packed)] 对应 C 的 #pragma pack(1)：字段紧挨着排，不插入任何填充。示例的 PackedLayout size = 10、align = 1，b 在偏移 1——一个 u64 坐在奇数地址上。packed 的用途是匹配外部既定格式：某些网络协议头、磁盘格式、硬件寄存器组就是这么排的，你没得选。但代价真实存在：字段可能未对齐，所以不能对 packed 字段取引用——&packed.b 会造出一个未对齐的 &u64，引用承诺对齐，这本身就是未定义行为，编译器会直接报错（E0793：reference to packed field is unaligned）。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "读 packed 字段的正确姿势：ptr::addr_of!(packed.b) 先拿地址（不创建中间引用，正是第 44 天讲的那条），再 ptr::read_unaligned 读值；写则用 write_unaligned。示例第 2 段就是这套动作。",
+            "Copy 类型的 packed 字段可以直接按值读（let v = packed.b;），编译器会生成未对齐读；但只要你想借引用、传 &packed.b 给函数，就必须走 addr_of! 路线。",
+            "packed(N) 可以指定最大对齐为 N（如 packed(2)），是全有全无之外的中间档，匹配某些 C 结构时用得上。",
+            "不要为了省内存给内部结构体加 packed：未对齐访问在 x86 上只是慢，在 ARM 等架构上可能直接 fault；省填充的正确办法是重排字段顺序，而不是 packed。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "5. 其他三种 repr：transparent、align、整数枚举"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "repr(transparent)：单字段结构体与内层类型布局完全相同。newtype 包装裸指针、句柄时用它，保证包装零成本且可与内层互转，FFI 里传句柄常见。",
+            "repr(align(N))：把结构体对齐抬高到 N（如 align(64) 占满一条缓存行，避免多线程伪共享；align(4096) 对齐到页，做 DMA 缓冲或 mmap 映射时用）。它只抬高不降低。",
+            "repr(u8) / repr(i32) 等整数枚举：判别值按指定整数类型存储，示例的 MsgKind size = 1，kind as u8 就是协议字节。反过来把字节转回枚举没有安全直转，要手写 match 做校验——外部字节可能不是合法判别值，transmute 造出非法枚举是未定义行为。",
+            "repr(C) 枚举：判别值按 C enum 的 int 存储，与 C 代码交换枚举时用；和整数枚举的区别是宽度由平台 C ABI 决定。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "6. 常见误解与报错读法"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "误解一：「加了 repr(C) 就能整块发网络」。错：字节序没定、填充字节未初始化，两件事 repr 都不管。整块发送的前提是零填充加字节序已处理，示例的 VirtqDesc 满足前者且本机小端与 virtio 约定一致。",
+            "误解二：「默认布局实测是 16，就可以按 16 写代码」。错：实测值不是契约，编译器升级、字段增删、目标平台变化都可能改布局。依赖布局就写 repr 并加 size_of / offset_of! 断言，让契约可被编译期检查。",
+            "误解三：「packed 更紧凑，内部结构体也该用」。错：packed 是为匹配外部格式付的税，未对齐读更慢甚至 fault；内部省内存靠字段排序。",
+            "报错 E0793（reference to packed field is unaligned）：你对 packed 字段取了引用。改法是按值拷贝读，或 addr_of! 加 read_unaligned / write_unaligned。",
+            "读源码习惯：看到 repr(C) 就问三件事——这块内存和谁共享、字节序谁负责、有没有填充字节被整块拷走。Firecracker 与 rust-vmm 里每个 repr(C) 结构体都经得起这三问，学它们把断言写在类型旁边的做法。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "可运行代码示例"
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "code": "cargo new rust-day45 --bin\ncd rust-day45",
+          "caption": "建工程"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "code": "//! 第 45 天 · 内存布局与 repr(C)：对齐、填充与 packed。\n//!\n//! 演示：\n//! 1. 默认 repr(Rust)：编译器可重排字段，布局不保证，size_of / align_of 观察；\n//! 2. repr(C)：字段按声明顺序、按 C 规则对齐填充，offset_of! 量偏移；\n//! 3. repr(C, packed)：去掉填充，字段可能未对齐，读字段要用 addr_of! + read_unaligned；\n//! 4. virtio 描述符同款的 repr(C) 结构体：16 字节、无填充，可与设备/内核共享布局；\n//! 5. repr(u8) 枚举：判别值占 1 字节，可当协议字段。\n\nuse std::mem::{align_of, offset_of, size_of};\nuse std::ptr;\n\n/// 默认布局：字段顺序与填充都由编译器决定，不可假设。\n#[allow(dead_code)]\nstruct RustLayout {\n    a: u8,\n    b: u64,\n    c: u8,\n}\n\n/// C 布局：顺序即声明顺序，b 前补 7 字节、c 后补 7 字节尾填充。\n#[repr(C)]\n#[allow(dead_code)]\nstruct CLayout {\n    a: u8,\n    b: u64,\n    c: u8,\n}\n\n/// packed：无填充，b 位于偏移 1，未对齐。\n#[repr(C, packed)]\n#[allow(dead_code)]\nstruct PackedLayout {\n    a: u8,\n    b: u64,\n    c: u8,\n}\n\n/// virtio 描述符的形状：u64 + u32 + u16 + u16，天然无填充，正好 16 字节。\n#[repr(C)]\n#[derive(Debug, Clone, Copy)]\nstruct VirtqDesc {\n    addr: u64,\n    len: u32,\n    flags: u16,\n    next: u16,\n}\n\n/// 协议里的类型字段：repr(u8) 把判别值钉死为 1 字节。\n#[repr(u8)]\n#[allow(dead_code)]\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\nenum MsgKind {\n    Hello = 1,\n    Data = 2,\n    Bye = 3,\n}\n\nfn main() {\n    // 1) 三种布局的尺寸与对齐\n    println!(\n        \"repr(Rust): size = {}, align = {}（编译器可重排，不可假设）\",\n        size_of::<RustLayout>(),\n        align_of::<RustLayout>()\n    );\n    println!(\n        \"repr(C):    size = {}, align = {}，偏移 a/b/c = {}/{}/{}\",\n        size_of::<CLayout>(),\n        align_of::<CLayout>(),\n        offset_of!(CLayout, a),\n        offset_of!(CLayout, b),\n        offset_of!(CLayout, c)\n    );\n    println!(\n        \"packed:     size = {}, align = {}，偏移 a/b/c = {}/{}/{}\",\n        size_of::<PackedLayout>(),\n        align_of::<PackedLayout>(),\n        offset_of!(PackedLayout, a),\n        offset_of!(PackedLayout, b),\n        offset_of!(PackedLayout, c)\n    );\n    assert_eq!(size_of::<CLayout>(), 24);\n    assert_eq!(size_of::<PackedLayout>(), 10);\n\n    // 2) packed 字段不能取引用：addr_of! 拿地址，read_unaligned 读值\n    let packed = PackedLayout {\n        a: 0xAA,\n        b: 0x1122_3344_5566_7788,\n        c: 0xBB,\n    };\n    // SAFETY: addr_of! 不创建中间引用；read_unaligned 允许未对齐读，\n    // packed 在本作用域内存活，b 已初始化。\n    let b_val = unsafe { ptr::read_unaligned(ptr::addr_of!(packed.b)) };\n    println!(\"packed.b（未对齐读）= {b_val:#x}\");\n    assert_eq!(b_val, 0x1122_3344_5566_7788);\n\n    // 3) repr(C) 描述符：布局确定，才能整块拷进共享内存 / 读回\n    let desc = VirtqDesc {\n        addr: 0x1000,\n        len: 4096,\n        flags: 1,\n        next: 0,\n    };\n    println!(\n        \"VirtqDesc: size = {}, 偏移 addr/len/flags/next = {}/{}/{}/{}\",\n        size_of::<VirtqDesc>(),\n        offset_of!(VirtqDesc, addr),\n        offset_of!(VirtqDesc, len),\n        offset_of!(VirtqDesc, flags),\n        offset_of!(VirtqDesc, next)\n    );\n    assert_eq!(size_of::<VirtqDesc>(), 16);\n\n    let mut buf = [0u8; 16];\n    // SAFETY: desc 是 repr(C) 且无填充字节（16 字节全是字段），\n    // buf 长 16，两块内存不重叠，copy_nonoverlapping 的前提成立。\n    unsafe {\n        ptr::copy_nonoverlapping(\n            ptr::addr_of!(desc).cast::<u8>(),\n            buf.as_mut_ptr(),\n            size_of::<VirtqDesc>(),\n        );\n    }\n    // SAFETY: buf 刚由一个合法 VirtqDesc 整块拷入，按同类型读回；\n    // read_unaligned 不要求 buf 对齐到 8。\n    let back = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<VirtqDesc>()) };\n    println!(\"拷进字节缓冲再读回：{back:?}\");\n    assert_eq!(back.addr, 0x1000);\n    assert_eq!(back.len, 4096);\n\n    // 4) repr(u8) 枚举：判别值就是协议字节\n    let kind = MsgKind::Data;\n    println!(\n        \"MsgKind: size = {}，Data 的判别值 = {}\",\n        size_of::<MsgKind>(),\n        kind as u8\n    );\n    assert_eq!(size_of::<MsgKind>(), 1);\n    assert_eq!(kind as u8, 2);\n\n    println!(\"全部断言通过：布局是契约，repr 就是把契约写进类型。\");\n}",
+          "caption": "src/main.rs（完整代码，cargo run / clippy / fmt 三项已验证通过）"
+        },
+        {
+          "kind": "callout",
+          "text": "本机实测 cargo run 输出：repr(Rust): size = 16, align = 8（编译器可重排，不可假设）；repr(C): size = 24, align = 8，偏移 a/b/c = 0/8/16；packed: size = 10, align = 1，偏移 a/b/c = 0/1/9；packed.b（未对齐读）= 0x1122334455667788；VirtqDesc: size = 16，偏移 addr/len/flags/next = 0/8/12/14；拷进字节缓冲再读回：VirtqDesc { addr: 4096, len: 4096, flags: 1, next: 0 }；MsgKind: size = 1，Data 的判别值 = 2；全部断言通过：布局是契约，repr 就是把契约写进类型。运行方法：cargo run；再跑 cargo clippy -- -D warnings 与 cargo fmt --check，三项全过才算完成。"
+        },
+        {
+          "kind": "heading",
+          "text": "跟练任务（30 分钟内）"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "手算再验证：写三个 repr(C) 结构体——(u16, u8, u32)、(u32, u8, u16)、(u8, u8, u64)——先在纸上算 size 与每个字段偏移，再用 size_of / offset_of! 打印核对；把第二个重排字段顺序使 size 最小，算出省了几字节。",
+            "给 VirtqDesc 加布局断言：用 const _: () = assert!(size_of::<VirtqDesc>() == 16); 与 offset_of! 断言把契约钉在编译期；然后故意把 len 改成 u64，确认编译报错，再改回。",
+            "packed 读写练习：给 PackedLayout 写两个安全函数 get_b(&PackedLayout) -> u64 与 set_b(&mut PackedLayout, u64)，内部用 addr_of! / addr_of_mut! 加 read_unaligned / write_unaligned；写测试：set 后 get 回原值，且 a、c 两字段不被踩坏。",
+            "读真源码里的 repr：打开 rust-vmm 的 vm-memory 或 Firecracker 的 virtio 相关代码，搜 repr(C)，找一个结构体，回答三问：和谁共享内存、字节序谁负责、有没有填充。把结论记进卡点清单，一句话即可。"
+          ],
+          "verification": "示例 cargo run 输出与上文一致、clippy 零警告、fmt 通过；跟练 1 三个结构体的手算与实测一致并说得出重排省的字节数；跟练 2 改字段类型时编译期断言确实报错；跟练 3 两个函数测试全过且 a、c 未被踩坏。"
+        },
+        {
+          "kind": "callout",
+          "text": "延伸（非必需）：Rust 参考手册 Type Layout 一章（免费，doc.rust-lang.org/reference/type-layout.html）是 repr 的权威定义；Rustonomicon 的 repr 一节（免费，doc.rust-lang.org/nomicon/repr-rust.html）讲默认布局为何不保证。明天第 46 天进入 FFI：extern \"C\" 调 libc，今天的 repr(C) 正是把结构体传给 C 的前提。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "默认 repr(Rust) 结构体为什么不能假设字段顺序与 size？什么时候必须加 repr？",
+          "a": "编译器可重排字段、自由安排填充以省内存，布局随编译器版本与目标平台而变，实测值不是契约。布局要跨边界时必须钉死：传给 C、共享内存、映射设备、落盘协议格式，用 repr(C) 等属性显式声明。"
+        },
+        {
+          "q": "repr(C) 结构体 { a: u8, b: u64, c: u8 } 的 size 与各字段偏移是多少？填充在哪？",
+          "a": "size = 24，align = 8，偏移 a/b/c = 0/8/16。a 后 7 字节填充让 b 满足 8 对齐，c 后 7 字节尾填充让 size 成为 align 的整数倍，保证数组元素都对齐。"
+        },
+        {
+          "q": "packed 结构体为什么不能对字段取引用？正确读法是什么？",
+          "a": "packed 去掉填充，字段可能未对齐（如 u64 在偏移 1）；引用承诺对齐，未对齐引用本身是未定义行为，编译器报 E0793。正确读法：addr_of! 拿地址不建中间引用，再 read_unaligned 读值（写用 write_unaligned）；Copy 字段也可直接按值读。"
+        },
+        {
+          "q": "加了 repr(C) 的结构体就能整块 memcpy 发到网络吗？还差哪两件事？",
+          "a": "不能直接。repr(C) 只定字段顺序与填充，不定字节序（协议字节序要 to_le / from_le 等转换），且填充字节未初始化，整块发送会泄漏未初始化内存、比较结果不稳定。整块拷的前提是零填充加字节序已处理，否则逐字段序列化或先清零。"
+        },
+        {
+          "q": "repr(transparent)、repr(align(N))、repr(u8) 枚举各解决什么问题？",
+          "a": "transparent 保证单字段 newtype 与内层布局相同、零成本互转；align(N) 抬高对齐（缓存行防伪共享、页对齐做 DMA/mmap）；repr(u8) 把枚举判别值钉为 1 字节当协议字段，但字节转回枚举必须手写 match 校验，transmute 造非法判别值是未定义行为。"
+        }
+      ],
+      "checklist": [
+        "能说清 repr(Rust) 为什么可重排、实测 size 为什么不能当契约，以及布局跨边界时必须 repr 的判断标准",
+        "能手算 repr(C) 结构体的偏移与 size（偏移逐个对齐、size 最后对齐），并用 size_of / align_of / offset_of! 验证",
+        "能解释 packed 的用途与代价，说清 E0793 的成因，会用 addr_of! 加 read_unaligned / write_unaligned 读写 packed 字段",
+        "示例 cargo run / clippy / fmt 三项全过，能说清 CLayout 24 字节、PackedLayout 10 字节、VirtqDesc 16 字节零填充这三组数字的来历",
+        "能说清 repr(C) 不管字节序与填充字节未初始化两个坑，卡点清单已更新（默认布局不保证、packed 未对齐、整块拷贝的前提）"
+      ]
     }
   ]
 }
