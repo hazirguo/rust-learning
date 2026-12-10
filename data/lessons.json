@@ -9109,6 +9109,180 @@
         "示例 cargo run / clippy / fmt 三项全过，能说清 CLayout 24 字节、PackedLayout 10 字节、VirtqDesc 16 字节零填充这三组数字的来历",
         "能说清 repr(C) 不管字节序与填充字节未初始化两个坑，卡点清单已更新（默认布局不保证、packed 未对齐、整块拷贝的前提）"
       ]
+    },
+    {
+      "dayNumber": 46,
+      "weekNumber": 7,
+      "title": "FFI 调用 libc：extern \"C\"、CString 与安全封装",
+      "lessonDate": "2026-12-10",
+      "goal": "能手写 extern \"C\" 声明调用 libc 函数，用 CString/CStr 跨越字符串边界，并把每处 unsafe 关进带 SAFETY 注释的安全封装里。",
+      "summary": "FFI 的本质是自己当头文件：签名写错编译器不报错；字符串靠 CString/CStr 过界，返回值立刻复制成拥有型，unsafe 只出现在小封装内。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "extern 块与类型映射",
+              "minutes": "15 分钟",
+              "detail": "读核心讲解第 1-2 节：unsafe extern \"C\" 怎么声明，c_int/c_char 等类型为什么不能用 i32/u8 猜"
+            },
+            {
+              "label": "字符串过界",
+              "minutes": "15 分钟",
+              "detail": "读第 3-4 节：CString/CStr 的分工，getenv 返回指针为什么必须立刻复制"
+            },
+            {
+              "label": "错误处理与安全封装",
+              "minutes": "10 分钟",
+              "detail": "读第 5-6 节：返回值加 errno 的读法，SAFETY 注释写什么、封装边界划在哪"
+            },
+            {
+              "label": "代码验证与自测",
+              "minutes": "20 分钟",
+              "detail": "敲一遍可运行示例（cargo run），做跟练与自测题，更新卡点清单"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "核心讲解"
+        },
+        {
+          "kind": "heading",
+          "text": "1. FFI 是什么：你自己当头文件"
+        },
+        {
+          "kind": "paragraph",
+          "text": "在 C 里调用 libc，头文件替你声明了签名，链接器按符号名找实现。Rust 调 C 时没有头文件可读，你在 unsafe extern \"C\" 块里写的每一行声明，就是你亲手抄的头文件：函数名、参数个数与类型、返回值类型，全部由你担保。编译器只按你写的签名生成调用代码，链接器只按符号名对接——签名抄错了（比如把 long 写成 i32、漏掉一个参数），编译和链接都不会报错，运行时按错误的寄存器/栈布局传参，结果是未定义行为。这是 FFI 与普通 Rust 调用的根本区别：普通调用有类型系统全程护航，跨界那一步护航结束，你的声明就是契约本身。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "为什么值得学手写这一层，而不是直接用 libc crate？因为读 Firecracker、Cloud Hypervisor 源码时，kvm-ioctls、vmm-sys-util 这类 crate 底层全是这种声明加封装；看懂裸 FFI，才能判断一个封装是否可信。今天的四个函数 getpid、strlen、clock_gettime、getenv 分别代表四种典型形态：无参返回标量、吃 C 字符串、往结构体指针里写结果、返回可能为 NULL 的字符串指针。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 类型映射：用 c_int，不要猜 i32"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "C 的 int 在绝大多数平台是 32 位，但标准只保证至少 16 位；Rust 侧要用 std::os::raw::c_int，它随目标平台自动对齐。同样地 char 用 c_char（在 x86_64 Linux 上是 i8，在 ARM Linux 上是 u8——这正是不能写死的原因），long 用 c_long（LP64 上 64 位，Windows LLP64 上 32 位）。",
+            "size_t 对应 usize，ssize_t 对应 isize；指针一律写 *const T / *mut T，可空性不在类型里，靠你检查 NULL。",
+            "结构体参数必须 repr(C)（昨天的课）：clock_gettime 的 struct timespec 两个 long 字段，Rust 侧 Timespec 用 c_long 加 repr(C) 才能保证布局一致。",
+            "edition 2024 起 extern 块要写 unsafe extern \"C\"，显式承认这批声明未经核实；调用这些函数本身也是 unsafe 操作。老代码里不带 unsafe 的 extern 块是 2021 及以前的写法，读源码时两种都会见到。",
+            "链接方面：libc 在 Linux 上默认就链接（Rust 程序本身依赖它），声明完直接能调；调第三方库才需要 #[link(name = \"...\")] 或 build.rs 里 println!(\"cargo:rustc-link-lib=...\")。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 字符串过界：CString 送出去，CStr 接回来"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Rust 字符串是长度加字节、可以含 NUL、不保证结尾；C 字符串是靠 NUL 结尾定界。两个方向各有一个专用类型。送出去用 CString：CString::new(\"hello\") 复制一份字节并补上结尾 NUL，输入里若已含 NUL 直接返回 Err——这一步检查就是跨界前的安全门，因为含 NUL 的字符串传给 C 会被截断，轻则逻辑错，重则绕过校验。拿到 CString 后用 as_ptr() 交出 *const c_char，注意 CString 本体必须活到调用结束：把 as_ptr() 的结果存下来、让 CString 先 drop，就是悬垂指针，这是 FFI 新手第一大坑。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "接回来用 CStr：CStr::from_ptr(ptr) 是 unsafe，因为它要求你担保 ptr 非空、指向 NUL 结尾的合法字节、且在借用期间不被改动。CStr 是借用视图（类似 &str），to_str() 做 UTF-8 校验，to_string_lossy() 容错转换。示例里 getenv 的返回值立刻 to_string_lossy().into_owned() 复制成 String，原因在下一节。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. getenv 的教训：C 返回的指针，生命周期归 C 管"
+        },
+        {
+          "kind": "paragraph",
+          "text": "getenv 返回的指针指向 libc 内部的 environ 数组，不是你的内存。后续任何 setenv/unsetenv 都可能让它失效，多线程下更没有同步保证。C 程序员对此习以为常（用完即弃、需要就 strdup），Rust 侧对应的纪律是：拿到 CStr 视图后立刻复制成拥有型 String，绝不把借用存进结构体或跨 await 点持有。同样模式适用于 strerror、asctime、getpwuid 等一票返回静态缓冲区的 libc 函数——它们在 Rust 里都必须当场复制。反过来，C 要求你释放的返回值（如 strdup、realpath 传 NULL 时）则要配对调用 free，漏了是泄漏，Rust 的 Drop 不会自动帮你，因为所有权契约写在 man page 里，不在类型里。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 错误处理：返回值先行，errno 随后，且要快"
+        },
+        {
+          "kind": "paragraph",
+          "text": "libc 的错误约定五花八门：clock_gettime 返回 -1 并设 errno，getenv 返回 NULL 表示不存在（不是错误），getpid 根本不失败。封装时逐个查 man page 的 RETURN VALUE 一节，把约定翻译成 Rust 的 Result/Option：示例里 clock_gettime 非零就用 std::io::Error::last_os_error() 读 errno 包成 io::Error。注意 errno 是线程局部的、且会被后续任何 libc 调用覆盖，所以必须在失败后第一时间读——last_os_error() 要紧跟调用，中间不要插入 println! 之类可能调 libc 的代码。还有一类函数用返回值本身报错误且不设 errno（如 pthread 系列返回错误码），翻译时别套错模板。"
+        },
+        {
+          "kind": "heading",
+          "text": "6. 安全封装：unsafe 关进小房间，SAFETY 注释写清担保"
+        },
+        {
+          "kind": "paragraph",
+          "text": "今天示例的每个 pub 风格函数都是安全签名（fn pid() -> i32、fn env_var(&str) -> Option<String>），unsafe 只出现在函数体内部一小块，前面一行 // SAFETY: 注释写清为什么这次调用满足 C 侧的全部前置条件。这正是第 43 天讲的安全抽象在 FFI 上的落地：审查者只需盯着这几个小房间核对担保是否成立，调用方则完全不用碰 unsafe。判断封装是否合格的标准：如果一个安全函数能被安全代码以某种输入触发未定义行为，封装就是破的——比如 env_var 若不检查 CString::new 的 Err、或把 CStr 借用返回出去，都是破的。"
+        },
+        {
+          "kind": "callout",
+          "text": "常见误解三连：其一，以为声明写错编译器会报——不会，链接只认符号名。其二，以为 &str 能直接传给 C——它不以 NUL 结尾，必须先 CString 化（或者用 c\"...\" 字面量，Rust 1.77 起的 C 字符串字面量，类型是 &'static CStr，适合常量）。其三，以为 unsafe extern 块里的函数调用就不用再写 unsafe——声明和调用是两处担保，调用点仍要 unsafe 块包住。"
+        },
+        {
+          "kind": "heading",
+          "text": "可运行代码示例"
+        },
+        {
+          "kind": "paragraph",
+          "text": "新建工程：cargo new ffi-demo，把下面代码存为 src/main.rs，cargo run 即可（Linux；CLOCK_MONOTONIC 的值 1 是 Linux 的，macOS 上是 6，这正是常量也要查头文件的原因）。预期输出形如：pid = 1846（你的进程号）；strlen(\"hello, ffi\") = 10；loop acc = 49999995000000, elapsed = 约 100 ms（随机器而变）；HOME = 你的家目录；NO_SUCH_VAR_XYZ = None。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "code": "use std::ffi::{CStr, CString};\nuse std::os::raw::{c_char, c_int, c_long};\n\n// 与 C 的 struct timespec 对应：昨天学的 repr(C) 今天就用上了。\n#[repr(C)]\n#[derive(Debug, Default)]\nstruct Timespec {\n    tv_sec: c_long,\n    tv_nsec: c_long,\n}\n\n// 声明要调用的 libc 函数。签名必须与 C 头文件逐字对齐，\n// 编译器不会帮你核对——写错了就是未定义行为。\nunsafe extern \"C\" {\n    fn getpid() -> c_int;\n    fn strlen(s: *const c_char) -> usize;\n    fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;\n    fn getenv(name: *const c_char) -> *const c_char;\n}\n\nconst CLOCK_MONOTONIC: c_int = 1; // Linux 上 <time.h> 里的值\n\n// 安全封装：把 unsafe 关在小函数里，对外只暴露安全签名。\nfn pid() -> i32 {\n    // SAFETY: getpid 无参数、无失败模式，返回当前进程号。\n    unsafe { getpid() }\n}\n\nfn monotonic_now() -> std::io::Result<Timespec> {\n    let mut ts = Timespec::default();\n    // SAFETY: ts 是有效的可写 Timespec，布局与 C 一致（repr(C)）；\n    // CLOCK_MONOTONIC 是合法的 clock id。\n    let rc = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };\n    if rc == 0 {\n        Ok(ts)\n    } else {\n        Err(std::io::Error::last_os_error())\n    }\n}\n\nfn c_strlen(s: &CStr) -> usize {\n    // SAFETY: CStr 保证以 NUL 结尾且指针有效，正是 strlen 要求的。\n    unsafe { strlen(s.as_ptr()) }\n}\n\nfn env_var(name: &str) -> Option<String> {\n    // CString::new 会拒绝内部含 NUL 的字符串——这是跨界前的检查。\n    let c_name = CString::new(name).ok()?;\n    // SAFETY: c_name 在调用期间存活且以 NUL 结尾。\n    let ptr = unsafe { getenv(c_name.as_ptr()) };\n    if ptr.is_null() {\n        return None;\n    }\n    // SAFETY: getenv 返回指向 NUL 结尾字符串的指针（或 NULL，已排除）；\n    // 我们立刻复制成 String，不持有借用——因为下一次 setenv 可能让它失效。\n    let value = unsafe { CStr::from_ptr(ptr) };\n    Some(value.to_string_lossy().into_owned())\n}\n\nfn main() {\n    println!(\"pid = {}\", pid());\n\n    let msg = CString::new(\"hello, ffi\").unwrap();\n    println!(\"strlen({msg:?}) = {}\", c_strlen(&msg));\n\n    let t1 = monotonic_now().expect(\"clock_gettime\");\n    let mut acc: u64 = 0;\n    for i in 0..10_000_000u64 {\n        acc = acc.wrapping_add(i);\n    }\n    let t2 = monotonic_now().expect(\"clock_gettime\");\n    let elapsed_ms = (t2.tv_sec - t1.tv_sec) as f64 * 1000.0\n        + (t2.tv_nsec - t1.tv_nsec) as f64 / 1_000_000.0;\n    println!(\"loop acc = {acc}, elapsed = {elapsed_ms:.3} ms\");\n\n    match env_var(\"HOME\") {\n        Some(home) => println!(\"HOME = {home}\"),\n        None => println!(\"HOME 未设置\"),\n    }\n    println!(\"NO_SUCH_VAR_XYZ = {:?}\", env_var(\"NO_SUCH_VAR_XYZ\"));\n}\n",
+          "caption": "src/main.rs：四个 libc 函数的声明与安全封装（已在本机 cargo run 验证）"
+        },
+        {
+          "kind": "callout",
+          "text": "读报错的姿势：若链接期报 undefined reference to `xxx'，是符号名写错或库没链接；若编译期报 call to unsafe function，是调用点没包 unsafe 块；若运行期段错误，先怀疑签名抄错、指针生命周期、结构体布局三件事，而不是怀疑 libc。"
+        },
+        {
+          "kind": "heading",
+          "text": "跟练任务（30 分钟）"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "把示例敲进自己的工程跑通，然后新增 getuid/geteuid 两个封装（签名查 man getuid），打印 uid/euid，并与 id 命令的输出对照。",
+            "新增一个封装调用 sysconf(_SC_NPROCESSORS_ONLN) 拿到在线 CPU 数（Linux 上该常量值为 84，先在 /usr/include 里 grep 验证再写），与 nproc 输出对照；sysconf 失败返回 -1 且可能不设 errno，封装成 Option 并写清 SAFETY 注释。",
+            "故意制造一次悬垂：写一个函数返回 CString::new(\"x\").unwrap().as_ptr() 并在外面 strlen 它，观察结果（可能正常、可能乱码、可能崩溃），然后删掉，写一句笔记说明为什么这类 bug 不稳定复现。",
+            "把 env_var 改成返回借用版 fn env_ref(name: &str) -> Option<&CStr>，看编译器如何用生命周期报错拦你，读懂报错里它在保护什么，再改回拥有型版本。"
+          ],
+          "verification": "cargo run 输出 uid/euid 与 id 一致、CPU 数与 nproc 一致；每个 unsafe 块前都有一行 SAFETY 注释且能口头复述担保内容；cargo clippy 无警告。"
+        },
+        {
+          "kind": "heading",
+          "text": "延伸阅读（免费）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "The Rustonomicon 的 FFI 章节（doc.rust-lang.org/nomicon/ffi.html）讲类型映射与回调；std::ffi 模块文档讲 CString/CStr 的全部契约；man 3 getenv、man 2 clock_gettime 的 RETURN VALUE 与 ERRORS 两节，是封装前必查的原文。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "extern 块里把 clock_gettime 的第二参数误写成 *mut u8，编译和链接会报错吗？运行时会发生什么？",
+          "a": "都不会报错：编译器按你声明的签名生成调用，链接器只按符号名 clock_gettime 对接。运行时 C 侧按 struct timespec 往指针处写 16 字节，你的缓冲区若只有 1 字节就是越界写，未定义行为。声明即契约，抄错无人兜底。"
+        },
+        {
+          "q": "为什么 c_char 不能写死成 i8？c_long 不能写死成 i64？",
+          "a": "C 标准对 char 的符号性和 long 的宽度只给下限：char 在 x86_64 Linux 是有符号、ARM Linux 是无符号；long 在 LP64（Linux）是 64 位、LLP64（Windows）是 32 位。std::os::raw 的 c_* 别名随目标平台自动对齐，写死就是把可移植性赌在当前机器上。"
+        },
+        {
+          "q": "CString::new(\"a\\0b\") 为什么返回 Err？如果强行绕过把字节传给 strlen 会怎样？",
+          "a": "Rust 字符串允许内含 NUL，但 C 靠 NUL 定界，含 NUL 的输入传过去会被截断成 \"a\"，strlen 返回 1 而非 3，校验类逻辑可能被绕过。CString::new 在跨界前把这类输入挡下，是安全封装的一部分。"
+        },
+        {
+          "q": "getenv 返回的指针为什么必须立刻复制成 String，不能存成 &CStr 长期持有？",
+          "a": "指针指向 libc 内部 environ 数组，所有权和生命周期都归 C 管：后续 setenv/unsetenv 可能让它失效，多线程下无同步。借用视图活得越久，失效风险越大；当场复制成拥有型 String 后，后续使用与 C 侧完全脱钩。"
+        },
+        {
+          "q": "clock_gettime 返回 -1 后，为什么读 errno 必须紧跟其后，中间不能先 println! 记录日志？",
+          "a": "errno 是线程局部变量，会被后续任何 libc 调用覆盖，println! 底层走 write 等调用就可能改写它。std::io::Error::last_os_error() 必须在失败后第一时间执行，拿到错误码后再慢慢打日志。"
+        }
+      ],
+      "checklist": [
+        "能说清 FFI 声明即契约：签名抄错编译链接都不报错，后果是未定义行为，审查时要逐字对头文件/man page",
+        "能正确映射类型：c_int/c_char/c_long/usize 与 repr(C) 结构体，不写死 i32/i8/i64 猜平台",
+        "能分清 CString（送出、查内含 NUL、本体须活到调用结束）与 CStr（接回、from_ptr 的三项担保）",
+        "示例 cargo run 跑通，能解释 getenv 立刻复制、errno 立刻读这两条纪律各自防的是什么",
+        "每个 unsafe 块前有 SAFETY 注释，封装对外是安全签名；跟练的 getuid/sysconf 已与 id/nproc 对照一致"
+      ]
     }
   ]
 }
