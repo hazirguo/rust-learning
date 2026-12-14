@@ -9759,6 +9759,165 @@
         "能说清 OwnedFd / BorrowedFd / RawFd 的关闭责任归属",
         "stat 解析正确处理 comm 括号与进程消失两种情况"
       ]
+    },
+    {
+      "dayNumber": 50,
+      "weekNumber": 8,
+      "title": "cgroup v2：限额、用量与 max 哨兵——项目 4 的另一本账",
+      "lessonDate": "2026-12-14",
+      "goal": "能定位自己所在的 cgroup，正确解析 memory.max、cpu.max、cpu.stat 等文件，分清不限、文件不存在与解析失败三种状态，并说清有效限额为什么要沿祖先链取最小值。",
+      "summary": "第 8 周开局补上项目 4 的另一半：/proc 回答用了多少，cgroup 回答被限多少——限额文件里的 max 是哨兵不是数字，读它要用 Option 把三种状态分开。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "两本账",
+              "minutes": "10 分钟",
+              "detail": "读第 1 节：/proc 与 cgroup 的分工、v2 统一层级、文件即接口"
+            },
+            {
+              "label": "文件地图",
+              "minutes": "15 分钟",
+              "detail": "读第 2-3 节：memory/cpu/pids 三组文件、max 哨兵与 Option<Option<T>>"
+            },
+            {
+              "label": "限额语义",
+              "minutes": "15 分钟",
+              "detail": "读第 4-5 节：cpu.max 配额与节流、memory.high 与 max 的区别、祖先链取最小"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "20 分钟",
+              "detail": "照示例写解析器，cargo run 对照预期输出，再做跟练与自测"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 两本账：/proc 管进程，cgroup 管一组进程"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 48 天说过：/proc 回答某个进程用了多少，cgroup 回答一组进程被限多少、超了多少。今天兑现后半句。cgroup（control group）是内核的资源记账与限额机制：进程被放进一棵目录树，每个目录是一个 cgroup，目录里的文件就是接口——写 memory.max 是设限，读 memory.current 是查用量，往 cgroup.procs 写 pid 是把进程搬进来。没有专用系统调用，open/read/write 三件套全搞定，这也是它对沙箱运行时友好的原因：Firecracker 的 jailer、Docker、systemd 限制一个服务，本质都是在某个目录下写这几个文件。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "v2 统一层级：所有控制器（cpu、memory、io、pids）挂在同一棵树 /sys/fs/cgroup 下，一个进程只属于一个 cgroup；v1 是每个控制器一棵树、进程在每棵树位置可不同，v2 把这团乱麻收成一棵。今天只学 v2。",
+            "控制器要启用才有文件：父 cgroup 把 cpu、memory 写进 cgroup.subtree_control，子目录里才出现 cpu.max、memory.max。文件不存在往往意味着控制器没启用或这是根 cgroup，不是读错了——示例把这种情况当正常状态打印，正是这个道理。",
+            "限额是分层的：子 cgroup 的实际可用量同时受自己和所有祖先的限额约束，有效限额是沿路径取最小值（第 5 节细说）。只读自己那一层会得出错误结论，这是监控代码最常见的坑。",
+            "今天只读不写：写限额、建子 cgroup 需要对目录有写权限，通常由 root 或 systemd 委托。读懂账本是本周目标；毕业项目若选沙箱运行器，写的那一半到时再补。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 文件地图：三组文件先认全"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "memory.max：内存硬上限，字节数或 max。超过且回收不回来就触发 OOM kill，杀的是这个 cgroup 里的进程，不牵连全机——这是沙箱隔离内存爆炸的核心机制。",
+            "memory.high：软上限。超过不杀，而是加大回收压力、让分配变慢，给进程自己收敛的机会。max 是悬崖，high 是减速带；生产配置常用 high 做预警、max 做兜底。",
+            "memory.current：当前用量（字节）。memory.events 记 low/high/max/oom/oom_kill 各事件计数，监控里盯 oom_kill 增量比盯 current 更能说明问题。memory.stat 是明细账（anon、file、kernel 等分项）。",
+            "cpu.max：两个数，配额与周期（微秒），如 50000 100000 表示每 100ms 最多用 50ms CPU，即 0.5 核；max 100000 表示不限。cpu.weight 是相对权重（默认 100），只在 CPU 紧张时按比例分，不设硬顶——weight 管公平，max 管上限，两者别混。",
+            "cpu.stat：usage_usec 累计 CPU 时间（微秒），nr_throttled 与 throttled_usec 记录被配额节流的次数与时长。进程明明没跑满却变慢，先看 throttled 有没有在涨。",
+            "pids.max / pids.current：进程数上限与当前数，防 fork 炸弹的第一道闸。io.max / io.stat 管块设备带宽与 IOPS，cpu.pressure / memory.pressure 是 PSI 压力指标，表示任务因等资源而停滞的时间占比。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. max 哨兵：三种状态必须分开"
+        },
+        {
+          "kind": "paragraph",
+          "text": "限额文件里写着 max 时，意思是 不限——它不是一个大数字。C 里处理这类哨兵的经典写法是返回 -1 或 ULONG_MAX 再靠调用方记得判断，忘了判断就把哨兵当真值参与运算，bug 隐蔽且难查。Rust 的做法是把状态写进类型：示例的 parse_limit 返回 Option<Option<u64>>，外层 None 表示解析失败，Some(None) 表示 max 不限，Some(Some(n)) 才是真限额。再叠加文件可能不存在，读限额实际有四种结局：文件不存在、内容非法、不限、有限额——前两种在示例里合并成 None 打印 文件不存在，严格场景应再拆开，但 不限 与 有限额 绝不能合并。用 0 表示不限尤其危险：memory.max 写 0 不是不限，而是几乎不给内存。"
+        },
+        {
+          "kind": "callout",
+          "text": "读法提醒：看到 Option<Option<T>> 先别嫌绕，它在 cgroup、配置解析、数据库可空列更新里反复出现——外层回答 有没有这个值，内层回答 这个值是不是空。两层各答一问，比一个哨兵值加注释可靠得多。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. cpu.max 的节流语义：配额用完就冻结"
+        },
+        {
+          "kind": "paragraph",
+          "text": "cpu.max 不是把 CPU 降频，而是记账冻结：每个周期（默认 100ms）内，这个 cgroup 所有线程合计用满配额后，全部被节流到下个周期才放行。于是 0.5 核的进程体验是跑 50ms、停 50ms，延迟呈锯齿——对延迟敏感的网关类负载，这比平均吞吐下降更致命，也是 cpu.stat 里 throttled_usec 值得监控的原因。对比 C/C++ 世界：这与你熟悉的 token bucket 是同构的，配额是桶容量、周期是补充间隔，只是执行者换成了调度器。另一个常见误解是把 cpu.max 的配额理解成单线程上限——它是 cgroup 内所有线程的合计，多线程程序撞顶更快。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 定位自己与有效限额：沿祖先链取最小"
+        },
+        {
+          "kind": "paragraph",
+          "text": "进程属于哪个 cgroup，读 /proc/self/cgroup：v2 下只有一行 0::/路径，路径相对 /sys/fs/cgroup 挂载点，0::/ 表示就在根。示例的 own_cgroup_dir 做这件事。但读到自己的 memory.max 不等于知道自己的有效限额：父级设了 1GiB、自己设了 max，有效限额仍是 1GiB；自己设 512MiB、父级 max，有效是 512MiB。正确算法是从自己的目录一路向上走到根，对每层存在的限额取最小值，max 视为无穷大不参与。跟练第 3 条就让你把这个算法写出来——它也是周六项目 4 收官时 top 显示限额的正确口径。还有一个竞态与 /proc 同源：读文件期间进程可能被迁移到别的 cgroup，读到的是一组近似快照，监控场景可接受，别拿它做精确计费。"
+        },
+        {
+          "kind": "heading",
+          "text": "6. 可运行示例：cgroup 解析器加自检"
+        },
+        {
+          "kind": "paragraph",
+          "text": "新建工程 cargo new day50，把下面代码放进 src/main.rs，cargo run 即可，无第三方依赖。样本部分用断言钉死 max 哨兵与 0.5 核换算；真实部分读你自己所在的 cgroup——若在根 cgroup 或容器未启用控制器，限额文件不存在是预期输出，不是失败。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "cgroup v2 解析：max 哨兵、cpu.max 换算、cpu.stat 取值、定位自身 cgroup",
+          "code": "use std::fs;\nuse std::path::{Path, PathBuf};\n\n/// cgroup v2 的限额文件里，\"max\" 是哨兵值：表示不限。\n/// 用 Option<u64> 表达它，None = 不限，别用 0 或 u64::MAX 冒充。\nfn parse_limit(content: &str) -> Option<Option<u64>> {\n    let t = content.trim();\n    if t == \"max\" {\n        return Some(None);\n    }\n    t.parse::<u64>().ok().map(Some)\n}\n\n/// cpu.max 形如 \"100000 100000\"（配额 微秒 / 周期 微秒），\n/// 或 \"max 100000\"。返回等效核数：配额/周期，None 表示不限核。\nfn parse_cpu_max(content: &str) -> Option<Option<f64>> {\n    let mut it = content.split_whitespace();\n    let quota = it.next()?;\n    let period: f64 = it.next()?.parse().ok()?;\n    if quota == \"max\" {\n        return Some(None);\n    }\n    let q: f64 = quota.parse().ok()?;\n    Some(Some(q / period))\n}\n\n/// cpu.stat / memory.stat 是多行 \"键 值\"，按键取值。\nfn parse_kv(content: &str, key: &str) -> Option<u64> {\n    content.lines().find_map(|line| {\n        let (k, v) = line.split_once(' ')?;\n        if k == key { v.trim().parse().ok() } else { None }\n    })\n}\n\n/// /proc/self/cgroup 在 v2 下只有一行 \"0::<路径>\"，路径相对挂载点。\nfn own_cgroup_dir(proc_content: &str) -> Option<PathBuf> {\n    let line = proc_content.lines().find(|l| l.starts_with(\"0::\"))?;\n    let rel = line.strip_prefix(\"0::\")?.trim().trim_start_matches('/');\n    let base = Path::new(\"/sys/fs/cgroup\");\n    Some(if rel.is_empty() { base.to_path_buf() } else { base.join(rel) })\n}\n\nfn read_opt(path: &Path) -> Option<String> {\n    // 文件不存在是常态：根 cgroup 没有 cpu.max/memory.max，\n    // 控制器没启用时文件也不出现。读不到就 None，不 panic。\n    fs::read_to_string(path).ok()\n}\n\nfn fmt_limit(v: Option<Option<u64>>, unit: &str) -> String {\n    match v {\n        Some(Some(n)) => format!(\"{n} {unit}\"),\n        Some(None) => \"max（不限）\".to_string(),\n        None => \"（文件不存在）\".to_string(),\n    }\n}\n\nfn main() {\n    // 1) 固定样本：把哨兵值与换算钉死\n    assert_eq!(parse_limit(\"max\\n\"), Some(None));\n    assert_eq!(parse_limit(\"268435456\\n\"), Some(Some(268_435_456)));\n    assert_eq!(parse_cpu_max(\"50000 100000\\n\"), Some(Some(0.5)));\n    assert_eq!(parse_cpu_max(\"max 100000\\n\"), Some(None));\n    let stat = \"usage_usec 1234567\\nuser_usec 1000000\\nnr_throttled 3\\n\";\n    assert_eq!(parse_kv(stat, \"usage_usec\"), Some(1_234_567));\n    assert_eq!(parse_kv(stat, \"nr_throttled\"), Some(3));\n    println!(\"样本: cpu.max=50000/100000 -> 0.5 核；memory.max=max -> 不限；usage_usec=1234567\");\n\n    // 2) 读自己所在的 cgroup\n    let proc = fs::read_to_string(\"/proc/self/cgroup\").expect(\"应能读 /proc/self/cgroup\");\n    let dir = own_cgroup_dir(&proc).expect(\"v2 应有 0:: 行\");\n    println!(\"self cgroup: {}\", dir.display());\n    println!(\"memory.max     = {}\", fmt_limit(read_opt(&dir.join(\"memory.max\")).as_deref().and_then(parse_limit), \"bytes\"));\n    println!(\"memory.current = {}\", fmt_limit(read_opt(&dir.join(\"memory.current\")).as_deref().and_then(parse_limit), \"bytes\"));\n    match read_opt(&dir.join(\"cpu.max\")).as_deref().and_then(parse_cpu_max) {\n        Some(Some(cores)) => println!(\"cpu.max        = {cores} 核\"),\n        Some(None) => println!(\"cpu.max        = max（不限）\"),\n        None => println!(\"cpu.max        = （文件不存在）\"),\n    }\n    if let Some(s) = read_opt(&dir.join(\"cpu.stat\")) {\n        println!(\"cpu.stat usage_usec = {:?}\", parse_kv(&s, \"usage_usec\"));\n    }\n    println!(\"cgroup 解析自检通过\");\n}"
+        },
+        {
+          "kind": "callout",
+          "text": "预期输出（usage_usec 每次不同；限额三行视环境而定）：样本: cpu.max=50000/100000 -> 0.5 核；memory.max=max -> 不限；usage_usec=1234567 / self cgroup: /sys/fs/cgroup（或你的实际路径）/ memory.max、memory.current、cpu.max 三行各为数值、max（不限）或（文件不存在）/ cpu.stat usage_usec = Some(某数) / cgroup 解析自检通过。运行方法：cargo run，再 cargo clippy -- -D warnings 应零警告。"
+        },
+        {
+          "kind": "heading",
+          "text": "7. 与沙箱的连接"
+        },
+        {
+          "kind": "paragraph",
+          "text": "把今天与第 48 天拼起来，项目 4 的数据面就齐了：/proc 给每个进程的 CPU tick 与 RSS，cgroup 给整组进程的限额、用量与节流/OOM 事件。沙箱运行器启动一个 Agent 任务时，标准动作是建子 cgroup、写 memory.max 与 cpu.max、把子进程 pid 写进 cgroup.procs、周期读 memory.current 与 cpu.stat 观测、结束时读 memory.events 确认有没有 oom_kill。明天算 CPU 占用率的差分，周六把这些装进刷新式 top 收官。"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "把示例敲进自己的工程跑通；在你机器上 cat /proc/self/cgroup 与对应目录的 memory.max、cpu.max，核对程序输出与文件内容一致，并确认文件不存在时程序不 panic。",
+            "扩展解析：读 pids.max 与 pids.current 并打印；再读 memory.events，打印 oom 与 oom_kill 计数（文件不存在时打印无此文件）。给 parse_kv 补一个单元测试：键不存在返回 None。",
+            "写 effective_memory_max(dir)：从给定 cgroup 目录逐级向上到 /sys/fs/cgroup 为止，收集每层 memory.max，返回沿途最小的有限额（全 max 或全不存在返回 None 表示不限）。用你自己的 cgroup 路径调用并打印结果。"
+          ],
+          "verification": "cargo run 输出与手动 cat 的文件内容一致；cargo test 全绿；clippy 零警告；effective_memory_max 对根目录返回 None 且不死循环。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "memory.max 里写着 max 是什么意思？为什么不能用 0 或 u64::MAX 表示不限？",
+          "a": "max 表示不设上限。用 0 会被误读成几乎不给内存（真写 0 就是这个效果）；用 u64::MAX 参与加减比较时会溢出或得出荒谬结论，且调用方容易忘记判断哨兵。正确做法是 Option<u64>：None 表示不限，Some(n) 才是真限额，类型上无法混淆。"
+        },
+        {
+          "q": "cpu.max 为 50000 100000 表示什么？进程会有什么可观测表现？",
+          "a": "每 100ms 周期内该 cgroup 所有线程合计最多用 50ms CPU，等效 0.5 核。用满配额后整个 cgroup 被节流冻结到下个周期，表现为跑停交替的锯齿延迟；cpu.stat 的 nr_throttled 与 throttled_usec 会持续增长。"
+        },
+        {
+          "q": "memory.high 与 memory.max 的区别是什么？",
+          "a": "high 是软上限：超过后加大内存回收压力、分配变慢，但不杀进程，给程序收敛机会。max 是硬上限：超过且回收不回来就 OOM kill 该 cgroup 内的进程。生产上常用 high 预警、max 兜底。"
+        },
+        {
+          "q": "自己 cgroup 的 memory.max 是 max，为什么进程仍可能被 OOM kill？",
+          "a": "限额分层生效：任一祖先 cgroup 设了有限的 memory.max，整棵子树都受它约束。有效限额是沿路径到根取最小值，只看自己一层会漏掉祖先的限额。"
+        },
+        {
+          "q": "读 cpu.max 时文件不存在，可能有哪些原因？程序应如何处理？",
+          "a": "常见原因：这是根 cgroup（根本身没有 cpu.max/memory.max）、父级没在 cgroup.subtree_control 启用 cpu 控制器、或 cgroup 已被删除。应把不存在当作一种正常状态（示例用 Option 表达），而不是 panic 或当成 0。"
+        }
+      ],
+      "checklist": [
+        "能说清 /proc 与 cgroup 的分工，以及 v2 统一层级下如何定位自己所在的 cgroup",
+        "示例 cargo run 输出与手动 cat 文件内容一致，clippy 零警告",
+        "能解释 max 哨兵、文件不存在、解析失败、有限额四种状态在类型上如何区分",
+        "能手算 cpu.max 配额对应的核数，并说清节流时 cpu.stat 哪个字段会涨",
+        "写出沿祖先链取最小值的有效限额函数并验证不死循环"
+      ]
     }
   ]
 }
