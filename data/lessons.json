@@ -9918,6 +9918,169 @@
         "能手算 cpu.max 配额对应的核数，并说清节流时 cpu.stat 哪个字段会涨",
         "写出沿祖先链取最小值的有效限额函数并验证不死循环"
       ]
+    },
+    {
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "detail": "读第 1 节：页表映射、按需缺页、四种组合（匿名/文件 × 私有/共享）",
+              "label": "映射模型",
+              "minutes": "10 分钟"
+            },
+            {
+              "detail": "读第 2 节：prot/flags/offset、MAP_FAILED、COW、msync 与页缓存一致性",
+              "label": "参数与语义",
+              "minutes": "15 分钟"
+            },
+            {
+              "detail": "读第 3 节：截断 SIGBUS、外部写入别名、为什么匿名构造安全而文件构造 unsafe",
+              "label": "安全边界",
+              "minutes": "15 分钟"
+            },
+            {
+              "detail": "照示例写 Mmap 封装，cargo run 对照预期输出，再做跟练与自测",
+              "label": "敲代码",
+              "minutes": "20 分钟"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. mmap 到底映射了什么"
+        },
+        {
+          "kind": "paragraph",
+          "text": "mmap 不是把文件读进内存，而是请内核在进程地址空间里划出一段虚拟地址区间，并把这段区间的页表项指向某种后备：文件的页缓存页，或者匿名页。真正的数据搬运发生在你第一次访问某一页、触发缺页异常时——内核这才把那一页装进来。所以映射一个 10 GB 文件本身几乎不花时间、不占物理内存，代价按你实际摸过的页算。这与 read 的区别是根本性的：read 是把字节复制进你自己的缓冲区，mmap 是让你的指针直接指向页缓存本身。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "对你这条主线，mmap 有两个身份。一是 VMM 的 guest 内存：Firecracker 给虚拟机分配的内存，本质就是宿主机进程里的一大段 mmap，KVM 通过 ioctl 把这段宿主虚拟地址登记为 guest 物理地址的后备，guest CPU 的读写最终落在这段映射上；快照文件恢复、共享内存型 virtio 队列也是同一招。二是沙箱与系统编程的通用工具：共享内存 IPC、大文件随机访问、只读映射可执行文件与动态库（加载器就是这么干的）。下周读 rust-vmm 的 vm-memory 时，你看到的 GuestMemoryMmap 就是今天这个封装的放大版。"
+        },
+        {
+          "items": [
+            "匿名私有（MAP_PRIVATE | MAP_ANONYMOUS，fd=-1）：无后备文件，初始全零，写时分配物理页。guest 内存、malloc 大块分配（glibc 对大请求走 mmap）都是它。",
+            "文件私有（MAP_PRIVATE + fd）：读文件内容，写入触发写时复制（COW），改动只进自己的副本，永不回写文件。加载 .so、只读解析大文件用它。",
+            "文件共享（MAP_SHARED + fd）：写入直接改页缓存，别的进程映射同一文件立刻可见，经普通 read 也能读到；落盘时机由内核回写或 msync 决定。",
+            "匿名共享（MAP_SHARED | MAP_ANONYMOUS）：fork 后父子共享同一批物理页，是最老的共享内存 IPC 形态；现代写法多用 memfd_create 造一个匿名文件再共享映射。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 关键参数与 C 对照"
+        },
+        {
+          "items": [
+            "prot 是页级权限（PROT_READ / PROT_WRITE / PROT_EXEC），由硬件页表强制：往只读映射写不是返回错误码，而是 SIGSEGV 当场杀进程——Rust 的引用规则管不到这一层，封装时必须保证给出的 &mut [u8] 背后真的是可写映射。",
+            "offset 必须页对齐，length 会被向上取整到整页；映射长度之外的尾巴字节属于同一页、可以摸，但跨页就越界。切片长度按你请求的 length 给，不要按取整后的长度给。",
+            "失败返回 MAP_FAILED，也就是 (void*)-1，不是 NULL。C 代码里拿 NULL 检查 mmap 返回值是流传几十年的经典 bug；示例里专门用 raw as isize == -1 判断，并立刻取 io::Error::last_os_error()。",
+            "MAP_PRIVATE 写文件不回写、MAP_SHARED 写文件不保证落盘：共享映射的写入先脏在页缓存里，同机其他读者马上可见，但掉电是否还在要靠 msync(MS_SYNC) 或 fsync——和 write 不 fsync 是同一本账。",
+            "进阶旗标先认脸：MAP_NORESERVE 不预留交换空间（超大 guest 内存常用，代价是内存不足时缺页直接 OOM 杀），MAP_HUGETLB 用大页降 TLB 压力，MAP_POPULATE 提前把页装进来。读 VMM 源码时会反复见到。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "paragraph",
+          "text": "和 C 对照着看，Rust 封装多做了三件事：所有权——Mmap 结构体独占这段映射，Drop 里 munmap，忘记解除映射和重复解除在类型上都不可能；边界——对外只给 &[u8] / &mut [u8] 切片，下标访问自带边界检查，裸指针只活在结构体内部；借用——切片的生命周期绑在 &self / &mut self 上，映射被 drop 后切片不可能还活着，悬垂指针被借用检查器挡在编译期。这正是第 43 天讲的安全抽象套路：unsafe 浓缩在构造与切片转换三处，每处写明不变量，外部接口全是安全的。"
+        },
+        {
+          "kind": "heading",
+          "text": "3. 为什么文件映射的构造必须是 unsafe"
+        },
+        {
+          "kind": "paragraph",
+          "text": "匿名映射的构造可以是安全函数：后备是内核给的零页，没有外部参与者，你拿到 &mut [u8] 后没人能绕过借用检查器来改它。文件映射不行，原因有二，任何一个都足以让 safe 抽象破产。"
+        },
+        {
+          "items": [
+            "截断即 SIGBUS：映射建立后若文件被 truncate 缩短，访问超出新文件尾的那一页会收到 SIGBUS 信号，进程直接被杀。Rust 的内存安全承诺里没有被信号杀死这一项，panic 也接不住它——所以只要映射可能被截断，构造就无法是安全的。示例里先 set_len(4096) 再映射，就是在手动维持这个不变量。",
+            "外部别名：MAP_SHARED 时别的进程、甚至本进程的普通 write，都能在你持有 &mut [u8] 期间改同一批字节。&mut 的独占性是编译器做优化的前提（它可以把读到的值缓存在寄存器里），外部写入会让这些优化变成未定义行为。引用别名规则不认进程边界。",
+            "所以生态里 memmap2 的 Mmap::map / MmapMut::map_mut 都是 unsafe fn，Safety 文档写的正是上面两条。不是作者偷懒，是这个抽象在 safe 层面根本立不住——这也是判断一个 unsafe 接口设计是否诚实的标准：它把哪条无法由类型保证的不变量，明确转移给了调用方。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "callout",
+          "text": "借用检查器报错读法：如果你先 let s = guest.as_slice(); 再调用 guest.as_mut_slice()，会报 cannot borrow guest as mutable because it is also borrowed as immutable。这不是 mmap 的限制，而是切片借用还活着。把读操作收进一个作用域、或先把需要的字节拷出来再写，借用结束即可——和第 3 天的规则完全一致，封装没有引入任何新魔法。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：手写 Mmap 封装（零外部 crate）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "示例不用 memmap2、也不用 libc crate，而是用第 46 天的 FFI 手法直接声明 mmap/munmap/msync 三个符号，亲手完成封装：匿名映射写入并读回，文件共享映射写入后经普通 read 验证落盘。注意三处 unsafe 各自的 SAFETY 注释——那就是这个抽象的全部不变量清单。"
+        },
+        {
+          "caption": "src/main.rs：Mmap 封装 + 匿名映射 + 文件共享映射",
+          "code": "use std::ffi::c_void;\nuse std::fs::{File, OpenOptions};\nuse std::io::{self, Read};\nuse std::os::fd::AsRawFd;\nuse std::ptr::NonNull;\n\n// Linux 常量（x86_64 / aarch64 通用值，见 mmap(2) 手册页）\nconst PROT_READ: i32 = 1;\nconst PROT_WRITE: i32 = 2;\nconst MAP_SHARED: i32 = 1;\nconst MAP_PRIVATE: i32 = 2;\nconst MAP_ANONYMOUS: i32 = 0x20;\nconst MS_SYNC: i32 = 4;\n\nunsafe extern \"C\" {\n    fn mmap(\n        addr: *mut c_void,\n        length: usize,\n        prot: i32,\n        flags: i32,\n        fd: i32,\n        offset: i64,\n    ) -> *mut c_void;\n    fn munmap(addr: *mut c_void, length: usize) -> i32;\n    fn msync(addr: *mut c_void, length: usize, flags: i32) -> i32;\n}\n\n/// 一段 mmap 映射的所有者：Drop 时 munmap，借用期间给出切片。\nstruct Mmap {\n    ptr: NonNull<u8>,\n    len: usize,\n}\n\nimpl Mmap {\n    /// 匿名私有映射：没有后备文件，相当于一块按页对齐、初始全零的内存。\n    /// 这是 VMM 分配 guest 内存最常用的形态，所以构造可以是安全的。\n    fn anonymous(len: usize) -> io::Result<Self> {\n        // SAFETY: addr=null 让内核选址；fd=-1 且带 MAP_ANONYMOUS；\n        // 返回值在下面与 MAP_FAILED(-1) 比较过才构造 NonNull。\n        let raw = unsafe {\n            mmap(\n                std::ptr::null_mut(),\n                len,\n                PROT_READ | PROT_WRITE,\n                MAP_PRIVATE | MAP_ANONYMOUS,\n                -1,\n                0,\n            )\n        };\n        Self::from_raw(raw, len)\n    }\n\n    /// 文件共享映射：写映射就是写文件（经页缓存），别的进程也能看见。\n    ///\n    /// # Safety\n    /// 调用方必须保证映射存续期间文件不被截断（否则访问被截掉的页会收到\n    /// SIGBUS 直接杀死进程，Rust 的 panic 机制接不住），且没有外部写入者\n    /// 与我们手里的 &[u8] / &mut [u8] 别名——引用别名规则不认进程边界。\n    unsafe fn map_file_shared(file: &File, len: usize) -> io::Result<Self> {\n        // SAFETY: fd 来自存活的 File；其余不变量由调用方按上面文档保证。\n        let raw = unsafe {\n            mmap(\n                std::ptr::null_mut(),\n                len,\n                PROT_READ | PROT_WRITE,\n                MAP_SHARED,\n                file.as_raw_fd(),\n                0,\n            )\n        };\n        Self::from_raw(raw, len)\n    }\n\n    fn from_raw(raw: *mut c_void, len: usize) -> io::Result<Self> {\n        // mmap 失败返回 MAP_FAILED = (void*)-1，不是 NULL！这是 C 代码里\n        // 最经典的检查错误：拿 NULL 去比，错误指针会被当成合法地址用。\n        if raw as isize == -1 {\n            return Err(io::Error::last_os_error());\n        }\n        // SAFETY: 已排除 MAP_FAILED，成功时内核保证非空、页对齐。\n        let ptr = unsafe { NonNull::new_unchecked(raw.cast::<u8>()) };\n        Ok(Self { ptr, len })\n    }\n\n    fn as_slice(&self) -> &[u8] {\n        // SAFETY: ptr/len 来自成功的 mmap，&self 保证映射在借用期间存活；\n        // u8 无对齐与有效值约束，任意字节都是合法 u8。\n        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }\n    }\n\n    fn as_mut_slice(&mut self) -> &mut [u8] {\n        // SAFETY: &mut self 保证本进程内没有其他引用与之别名；\n        // 文件共享映射的外部别名风险已由 map_file_shared 的 Safety 文档转移。\n        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }\n    }\n\n    fn sync(&self) -> io::Result<()> {\n        // SAFETY: ptr/len 是本结构拥有的映射；MS_SYNC 等脏页落盘后返回。\n        let rc = unsafe { msync(self.ptr.as_ptr().cast::<c_void>(), self.len, MS_SYNC) };\n        if rc != 0 {\n            return Err(io::Error::last_os_error());\n        }\n        Ok(())\n    }\n}\n\nimpl Drop for Mmap {\n    fn drop(&mut self) {\n        // SAFETY: ptr/len 正是 mmap 成功时给的值，且只在 Drop 里解除一次。\n        unsafe {\n            munmap(self.ptr.as_ptr().cast::<c_void>(), self.len);\n        }\n    }\n}\n\nfn main() -> io::Result<()> {\n    // 1) 匿名映射：guest 内存的雏形\n    let mut guest = Mmap::anonymous(4096)?;\n    let msg = b\"guest memory starts here\";\n    guest.as_mut_slice()[..msg.len()].copy_from_slice(msg);\n    println!(\"anon len = {}\", guest.as_slice().len());\n    println!(\n        \"anon text = {}\",\n        std::str::from_utf8(&guest.as_slice()[..msg.len()]).unwrap()\n    );\n    println!(\"anon byte[100] = {} (zero-filled)\", guest.as_slice()[100]);\n    drop(guest); // 显式 drop = 立刻 munmap，和 C 里手动 munmap 同一时刻\n\n    // 2) 文件共享映射：经映射写入，经普通 read 读回\n    let path = std::env::temp_dir().join(\"rust-day51-mmap.bin\");\n    let file = OpenOptions::new()\n        .read(true)\n        .write(true)\n        .create(true)\n        .truncate(true)\n        .open(&path)?;\n    file.set_len(4096)?; // 先撑大文件，否则映射到的页没有后备、访问即 SIGBUS\n\n    let text = b\"written through mmap, read through read()\";\n    {\n        // SAFETY: 本程序独占该临时文件，映射期间无人截断或外部写入。\n        let mut map = unsafe { Mmap::map_file_shared(&file, 4096)? };\n        map.as_mut_slice()[..text.len()].copy_from_slice(text);\n        map.sync()?;\n    } // map 在此 Drop -> munmap，文件内容已经落盘\n\n    let mut back = Vec::new();\n    File::open(&path)?.read_to_end(&mut back)?;\n    println!(\n        \"file text = {}\",\n        std::str::from_utf8(&back[..text.len()]).unwrap()\n    );\n    println!(\"file len = {}\", back.len());\n    std::fs::remove_file(&path)?;\n    Ok(())\n}\n",
+          "kind": "code",
+          "lang": "rust"
+        },
+        {
+          "kind": "callout",
+          "text": "运行方法：cargo new day51 后把代码放入 src/main.rs，cargo run。预期输出五行：anon len = 4096 / anon text = guest memory starts here / anon byte[100] = 0 (zero-filled) / file text = written through mmap, read through read() / file len = 4096。示例已在本机 cargo run 并通过 clippy -D warnings 验证。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 为下周读 vm-memory 埋三个伏笔"
+        },
+        {
+          "items": [
+            "地址翻译：VMM 里有两套地址——guest 物理地址与宿主虚拟地址。vm-memory 的核心工作就是把 guest 地址按内存区域（region）查表、做边界检查、换算成宿主指针；越界返回错误而不是让指针乱飞。你的 as_slice 是它的最简形态：一个 region、偏移即下标。",
+            "为什么不直接发 &mut [u8]：guest CPU 和设备 DMA 在宿主进程之外并发读写这段内存，和文件共享映射的外部别名是同一个问题。所以 vm-memory 对外给的是 VolatileSlice 这类易变访问接口，每次读写都真实落到内存、不许编译器缓存——今天理解了别名问题，下周看到 volatile 就不会觉得它多余。",
+            "区域与文件后备：快照恢复时 guest 内存可以由文件后备、按需缺页载入，启动速度因此极快；脏页追踪则靠写保护缺页或 KVM 的 dirty log。映射的旗标组合决定了这些能力的上限，读源码时先看 mmap 的参数，再看数据结构。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "把匿名映射改成 8192 字节，在偏移 4096 处用 to_le_bytes 写入 u64 值 0x1122_3344_5566_7788，再用 from_le_bytes 读回打印；不要把切片直接 cast 成 *mut u64——想想为什么（对齐与别名），字节序转换是安全且零成本的正道。",
+            "SIGBUS 实验（单独一个小工程或单独一次运行，不要和主示例混）：把 file.set_len(4096) 改成 set_len(0)，其余不变，cargo run 观察进程如何被杀；再在 shell 里 echo $? 看退出码（128+7=135，7 是 SIGBUS）。亲手见一次，比读十遍文档都记得牢。",
+            "给 Mmap 加一个只读构造 Mmap::anonymous 只读版或通用的 prot 参数，并让 as_mut_slice 只在可写时可用——想想类型上怎么表达（两个结构体？泛型标记？），写下你的取舍理由，这正是 memmap2 分 Mmap / MmapMut 两个类型的原因。",
+            "映射存活期间在另一个终端 cat /proc/<pid>/maps，找到你那段文件映射的行，核对地址范围长度是否为 4096、权限位是否为 rw-s（s 表示共享）；匿名映射那行则应是 rw-p 且无路径。"
+          ],
+          "verification": "验收：第 1 步读回值与写入一致且 clippy 零警告；第 2 步能解释为什么 mmap 本身成功、摸第一页才死；第 3 步能说清你的类型设计如何阻止对只读映射取 &mut [u8]；第 4 步 maps 输出与预期权限位一致。"
+        }
+      ],
+      "checklist": [
+        "能说清四种映射组合（匿名/文件 × 私有/共享）各自的后备与可见性",
+        "示例 cargo run 输出五行与预期一致，clippy 零警告",
+        "能解释 MAP_FAILED、COW、msync 三个语义点，并指出各自的经典误用",
+        "能复述文件映射构造 unsafe 的两条理由（截断 SIGBUS 与外部别名）",
+        "完成 SIGBUS 实验并能在 /proc/<pid>/maps 里认出自己的映射行"
+      ],
+      "dayNumber": 51,
+      "goal": "亲手把 mmap 封装成带 Drop 与切片接口的安全抽象，并说清文件映射为何必须标 unsafe。",
+      "lessonDate": "2026-12-15",
+      "quiz": [
+        {
+          "a": "返回 MAP_FAILED，即 (void*)-1。拿 NULL 比较会把 -1 当成合法地址继续用，第一次访问就段错误，且错误现场离真正的失败原因（比如 fd 无效、长度为 0）已经很远。正确做法是与 -1 比较后立刻读 errno。",
+          "q": "mmap 失败时返回什么？为什么拿 NULL 检查是 bug？"
+        },
+        {
+          "a": "文件不变：写入触发 COW，改动落进进程私有的副本页；进程内读回能看到自己写的内容。想让写入进文件必须用 MAP_SHARED，且落盘还要 msync/fsync 保证。",
+          "q": "MAP_PRIVATE 映射文件并写入，文件内容会变吗？进程内读回呢？"
+        },
+        {
+          "a": "其一，文件可被外部截断，访问被截掉的页触发 SIGBUS 直接杀进程，safe 代码不应能引发这种下场；其二，共享映射的字节可被其他进程或普通 write 在 &mut [u8] 存续期间修改，破坏独占别名前提、构成未定义行为。匿名映射没有外部参与者，两条都不成立。",
+          "q": "为什么匿名映射构造可以是安全函数，文件共享映射构造必须是 unsafe？给出两条理由。"
+        },
+        {
+          "a": "能读到：写入脏在页缓存里，同机所有读者看到的是同一批页。掉电不保证：脏页可能还没回写磁盘，持久性需要 msync(MS_SYNC) 或 fsync，这与 write 的语义一致。",
+          "q": "共享映射写入后还没 msync，另一个进程用 read 能读到新内容吗？掉电后呢？"
+        },
+        {
+          "a": "guest CPU 与 DMA 在宿主进程之外并发读写这段内存，相当于外部别名：编译器若按 &mut 独占假设缓存读值或重排访问，就会读到陈旧数据甚至产生未定义行为。VolatileSlice 保证每次访问真实落到内存，不做缓存与合并。",
+          "q": "VMM 为什么不把 guest 内存直接以 &mut [u8] 发给设备模拟代码，而要用 VolatileSlice？"
+        }
+      ],
+      "summary": "mmap 把页映射进地址空间：匿名映射是 guest 内存的雏形，文件共享映射则因截断 SIGBUS 与外部别名而只能是 unsafe 构造。",
+      "title": "mmap 内存映射：guest 内存、文件映射与 SIGBUS",
+      "weekNumber": 8
     }
   ]
 }
