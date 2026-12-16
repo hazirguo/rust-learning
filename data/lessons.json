@@ -10081,6 +10081,158 @@
       "summary": "mmap 把页映射进地址空间：匿名映射是 guest 内存的雏形，文件共享映射则因截断 SIGBUS 与外部别名而只能是 unsafe 构造。",
       "title": "mmap 内存映射：guest 内存、文件映射与 SIGBUS",
       "weekNumber": 8
+    },
+    {
+      "dayNumber": 52,
+      "weekNumber": 8,
+      "title": "子进程生命周期：Command、wait 与超时回收",
+      "lessonDate": "2026-12-16",
+      "goal": "亲手写出带超时、能排空管道、杀后必回收的子进程运行器，并说清僵尸、管道死锁与进程组逃逸三个坑。",
+      "summary": "沙箱运行器的骨架就是子进程生命周期管理：spawn 只是开始，排空管道、超时升级杀信号、wait 回收缺一不可，少一步就是死锁、僵尸或逃逸的孙进程。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "进程模型",
+              "minutes": "10 分钟",
+              "detail": "读第 1 节：fork/exec/wait 与 std::process::Command 的对照，ExitStatus 如何区分退出码与信号"
+            },
+            {
+              "label": "三个经典坑",
+              "minutes": "15 分钟",
+              "detail": "读第 2 节：僵尸进程、管道缓冲死锁、只杀父进程放跑孙进程"
+            },
+            {
+              "label": "超时回收",
+              "minutes": "15 分钟",
+              "detail": "读第 3 节：try_wait 轮询、SIGTERM 到 SIGKILL 的升级、pidfd 与进程组"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "20 分钟",
+              "detail": "照示例写 run_with_timeout，cargo run 对照预期输出，再做跟练与自测"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 从 fork/exec/wait 到 Command"
+        },
+        {
+          "kind": "paragraph",
+          "text": "你在 C 里拉起子进程是三步：fork 复制自己、子进程里 execve 换映像、父进程 waitpid 收尸。Rust 标准库的 std::process::Command 把这套封装成建造者模式：Command::new 选程序，args/env/current_dir 配参数，spawn 真正启动并返回 Child 句柄，Child::wait 阻塞回收并返回 ExitStatus。底层在 Unix 上走的是 posix_spawn 或 fork+exec（取决于配置），但语义与你熟悉的那套完全对应：spawn 失败（程序不存在、权限不足）以 io::Error 返回，而不是像 C 那样要靠子进程管道回传 errno——标准库内部用了一根 CLOEXEC 管道把 exec 的错误传回父进程，所以 spawn 的 Err 是可信的。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "ExitStatus 是个小状态机：正常退出时 code() 给 Some(n)；被信号杀死时 code() 是 None，要用 std::os::unix::process::ExitStatusExt::signal() 拿信号号。这对应 C 里 WIFEXITED / WIFSIGNALED 两组宏，Rust 把它做成了两个 Option，逼你把两种死法都处理掉。",
+            "Child 句柄被 drop 不会杀子进程，也不会自动 wait。忘了 wait，子进程退出后就变成僵尸（zombie）：只剩一条退出状态记录占着进程表，直到父进程 wait 或父进程自己退出被 init 收养回收。长时间运行的守护进程批量拉子进程又不回收，僵尸会堆满进程表——这是沙箱运行器最常见的低级事故。",
+            "Stdio 三件套决定 fd 去向：inherit 继承父进程的，null 接 /dev/null，piped 建管道并把读端交到 Child.stdout / Child.stderr 字段里。stdin 同理，写端在 Child.stdin。注意 piped 的读端是 Option，take() 取走后所有权归你，可以 move 进线程。",
+            "Command 默认不经 shell：args 是逐个 argv，不做变量展开和通配符。要 shell 语义就显式 Command::new(\"sh\").args([\"-c\", ...])，但在沙箱场景里这等于把注入面打开，能直 exec 就直 exec。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 三个经典坑"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "坑一，僵尸：kill 只是发信号，不等于回收。child.kill() 后必须 child.wait()，否则照样留僵尸。示例里超时分支 kill 完立刻 wait，就是这个道理。C 里 kill(pid, SIGKILL) 后不 waitpid 是同一个 bug。",
+            "坑二，管道死锁：管道缓冲默认 64 KiB。子进程往 piped 的 stdout 写超过这个量、而父进程在 wait 里干等不读，子进程阻塞在 write、父进程阻塞在 wait，永久死锁。解法是并发排空：独立线程读 stdout（stderr 若也 piped 还要再一个线程），或用 tokio 的异步读。Command::output() 内部就是这么做的，所以它不会死锁；自己 spawn 后手动 wait 的人最容易踩。",
+            "坑三，只杀父进程：你 spawn 的 sh 又 fork 出孙进程，你 kill 掉 sh，孙进程被 init 收养后继续跑，超时形同虚设。沙箱里这就是逃逸。解法是让子进程自成进程组（CommandExt::process_group(0)，对应 setpgid），超时时对整个进程组发信号（killpg，负 pid），一锅端。更彻底的是 cgroup 冻结加 cgroup.kill（第 50 天的账本），进程组挡不住 setsid 逃逸，cgroup 挡得住。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 超时回收：轮询、信号升级与 pidfd"
+        },
+        {
+          "kind": "paragraph",
+          "text": "std 没有带超时的 wait，标准做法是 try_wait 轮询：每隔几毫秒问一次退了没有，过了 deadline 就 kill 再 wait。轮询粒度决定超时精度与 CPU 占用，5 到 10 毫秒对秒级超时足够。更讲究的方案是 pidfd：pidfd_open 拿到代表进程的 fd 后可以 poll/epoll 等它退出（进程退出时 fd 变可读），还能用 pidfd_send_signal 发信号，彻底避开 pid 复用的竞态——你 kill 的 pid 可能已经不是原来那个进程了，这是 pidfd 存在的根本原因。tokio 的 tokio::process 内部正是用 SIGCHLD 加 pidfd（可用时）实现异步 wait，第 30 天的任务取消最终落到这一层。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "信号升级：礼貌的超时是先 SIGTERM 给宽限期（让程序刷盘、关连接），还不退再 SIGKILL。注意 std 的 Child::kill 在 Unix 上直接是 SIGKILL，没有 SIGTERM 版本；要发 SIGTERM 得用 rustix 或 libc 的 kill（第 46、47 天的手法），或 nix 的 signal::kill。",
+            "SIGKILL 不可捕获、不可忽略，但进程若卡在不可中断睡眠（D 状态，如等坏掉的 NFS 或驱动），SIGKILL 也要等它回到可中断点才生效。所以 kill 后 wait 仍可能阻塞，生产代码对这段回收也要有兜底预期。",
+            "退出状态要原样上报：超时杀掉的、被信号杀掉的、正常非零退出的，对上层是三种不同的结果。示例用 timed_out 布尔加 ExitStatus 一起返回，毕业项目 A 的运行器接口就该长这样，而不是压成一个 bool。"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "借用检查器报错读法：child.try_wait() 和 child.kill() 都要 &mut self，所以不能一边持有 child.stdout 的引用一边轮询。示例先 take() 把管道所有权 move 进读线程，child 本体就自由了。若你写 let out = &child.stdout; 再 child.wait()，报错 cannot borrow child as mutable because it is also borrowed as immutable——解法不是 clone，而是像示例这样用 take() 把所有权切出来。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：带超时的子进程运行器（零外部 crate）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "示例把三个坑一次演示完：正常退出拿退出码、sleep 5 被 200 毫秒超时 SIGKILL、大输出 200000 字节靠读线程排空不死锁。这就是毕业项目 A 极简沙箱运行器的骨架，后面几天往上加 namespace、rlimit 与 cgroup。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "src/main.rs：run_with_timeout + 三个场景",
+          "code": "use std::io::Read;\nuse std::os::unix::process::ExitStatusExt;\nuse std::process::{Child, Command, ExitStatus, Stdio};\nuse std::thread;\nuse std::time::{Duration, Instant};\n\nstruct Outcome {\n    status: ExitStatus,\n    stdout: Vec<u8>,\n    timed_out: bool,\n}\n\n/// 带超时的子进程运行器：超时则 SIGKILL 并回收，stdout 由独立线程排空。\nfn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Result<Outcome> {\n    cmd.stdout(Stdio::piped()).stderr(Stdio::null());\n    let mut child: Child = cmd.spawn()?;\n\n    // 关键：stdout 必须有人持续读。管道缓冲只有 64 KiB 左右，\n    // 子进程写满后会阻塞在 write 上，父进程若只等退出就是死锁。\n    let mut pipe = child.stdout.take().expect(\"stdout 已设为 piped\");\n    let reader = thread::spawn(move || {\n        let mut buf = Vec::new();\n        let _ = pipe.read_to_end(&mut buf);\n        buf\n    });\n\n    let deadline = Instant::now() + timeout;\n    let (status, timed_out) = loop {\n        if let Some(status) = child.try_wait()? {\n            break (status, false);\n        }\n        if Instant::now() >= deadline {\n            child.kill()?; // Unix 上即 SIGKILL，不可被捕获\n            break (child.wait()?, true); // kill 后仍须 wait，否则留僵尸\n        }\n        thread::sleep(Duration::from_millis(5));\n    };\n\n    let stdout = reader.join().expect(\"读线程不应 panic\");\n    Ok(Outcome { status, stdout, timed_out })\n}\n\nfn main() -> std::io::Result<()> {\n    // 1) 正常退出：拿到退出码与输出\n    let mut c = Command::new(\"sh\");\n    c.args([\"-c\", \"echo hello; exit 3\"]);\n    let o = run_with_timeout(c, Duration::from_secs(2))?;\n    println!(\n        \"fast: code={:?} out={:?}\",\n        o.status.code(),\n        String::from_utf8_lossy(&o.stdout)\n    );\n\n    // 2) 超时：sleep 5 被 200ms 超时杀掉，死于信号 9\n    let mut c = Command::new(\"sh\");\n    c.args([\"-c\", \"sleep 5\"]);\n    let o = run_with_timeout(c, Duration::from_millis(200))?;\n    println!(\"slow: timed_out={} signal={:?}\", o.timed_out, o.status.signal());\n\n    // 3) 大输出：200000 字节远超管道缓冲，靠读线程排空才不死锁\n    let mut c = Command::new(\"head\");\n    c.args([\"-c\", \"200000\", \"/dev/zero\"]);\n    let o = run_with_timeout(c, Duration::from_secs(2))?;\n    println!(\"big: bytes={} timed_out={}\", o.stdout.len(), o.timed_out);\n    Ok(())\n}\n"
+        },
+        {
+          "kind": "callout",
+          "text": "运行方法：cargo new day52 后把代码放入 src/main.rs，cargo run。预期输出三行：fast: code=Some(3) out=\"hello\\n\" / slow: timed_out=true signal=Some(9) / big: bytes=200000 timed_out=false。再跑 cargo clippy -- -D warnings 应零警告。做个对照实验：把读线程去掉、直接 wait，第三个场景会永久挂住——这就是管道死锁的现场。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 为读 jailer 与写毕业项目埋伏笔"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "Firecracker 的 jailer 本质就是个子进程启动器：它先做 chroot、降权、设 rlimit，再 exec 真正的 firecracker 进程，自己作为父进程 wait 并转发信号。下周读 jailer 源码时，盯住它的信号转发与回收路径，和今天的 run_with_timeout 对照。",
+            "pre_exec 钩子：CommandExt::pre_exec 允许在 fork 后、exec 前跑一段闭包，设 rlimit、setsid、改信号掩码都在这里。但它标 unsafe——fork 后的子进程处于极脆弱状态，只能调用异步信号安全的函数，分配内存、加锁都可能死锁（多线程父进程里尤其危险）。这正是第 43 天安全抽象的又一个实例：闭包里能做的事必须逐条论证。",
+            "输出捕获的上限：示例把 stdout 全量读进内存，恶意程序刷几个 GB 输出就能把运行器撑爆。生产版要给捕获设上限，超限截断并标记，或边读边落盘。跟练里先做截断版。"
+          ]
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "把示例改成信号升级版：超时先用 rustix 或 libc 发 SIGTERM，等 500 毫秒宽限，还不退再 child.kill()。用 sh -c 'trap \"echo bye; exit 0\" TERM; sleep 5' 验证它能优雅退出并打印 bye（注意 trap 后 sleep 的行为，可能需要 while 循环版脚本，自己调整到能观察到 bye 为止）。",
+            "给 stdout 捕获加上限 64 KiB：读线程只保留前 64 KiB 并继续排空剩余字节（不能停读，否则又死锁），Outcome 增加 truncated: bool。用 head -c 200000 /dev/zero 验证 truncated=true 且不挂死。",
+            "进程组实验：spawn sh -c 'sleep 30 & echo $!; wait'，只 kill sh，观察孙进程 sleep 是否还在（ps 查看）；再改用 process_group(0) 加 killpg 整组杀，验证孙进程一并消失。实验后手动清理残留 sleep 进程。"
+          ],
+          "verification": "三项都完成：SIGTERM 版能打印 bye 且 timed_out 语义正确；截断版输出 truncated=true、保留字节数不超过 64 KiB、程序不挂死；进程组实验能说清两种杀法的 ps 结果差异。cargo clippy -- -D warnings 零警告。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "child.kill() 之后为什么还必须 child.wait()？不 wait 会发生什么？",
+          "a": "kill 只是发 SIGKILL 信号，不回收进程表项。子进程退出后成为僵尸，只剩退出状态记录占着 pid，直到父进程 wait 或父进程退出被 init 收养。批量拉子进程的守护进程不回收会堆满僵尸。"
+        },
+        {
+          "q": "父进程 spawn 了 piped stdout 的子进程然后直接 wait，为什么输出一大就死锁？",
+          "a": "管道缓冲只有约 64 KiB，子进程写满后阻塞在 write，父进程阻塞在 wait 不读，两边互相等。必须并发排空：独立线程读管道，或用 output()（内部已并发读），或异步读。"
+        },
+        {
+          "q": "ExitStatus 的 code() 返回 None 说明什么？这时该看什么？",
+          "a": "说明进程不是正常退出，而是被信号杀死（Unix 上）。用 ExitStatusExt::signal() 拿信号号，如 SIGKILL 为 Some(9)。对应 C 的 WIFEXITED 为假、WTERMSIG 给信号。"
+        },
+        {
+          "q": "超时只 kill 直接子进程为什么挡不住孙进程？两种更彻底的办法是什么？",
+          "a": "孙进程在子进程死后被 init 收养继续运行。办法一：子进程自成进程组（process_group(0)），超时 killpg 整组，但挡不住孙进程 setsid 逃组。办法二：把进程放进 cgroup，超时用 cgroup.kill 整组回收，setsid 也逃不出去。"
+        },
+        {
+          "q": "pidfd 解决了 pid 的什么老问题？",
+          "a": "pid 复用竞态：进程退出后 pid 可能被新进程复用，你按 pid 发的信号可能打到无辜进程。pidfd 是绑定到具体进程实例的 fd，可 poll 等退出、pidfd_send_signal 发信号，目标死了就明确报错，不会误伤。"
+        }
+      ],
+      "checklist": [
+        "能对照 fork/exec/wait 说清 Command、Child、ExitStatus 各自对应什么",
+        "示例 cargo run 输出三行与预期一致，clippy 零警告",
+        "能复述僵尸、管道死锁、孙进程逃逸三个坑的成因与解法",
+        "能解释 SIGTERM 到 SIGKILL 的升级策略，以及 std 的 kill 为何不够用",
+        "完成跟练至少两项（信号升级、输出截断、进程组实验）"
+      ]
     }
   ]
 }
