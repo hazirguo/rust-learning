@@ -10233,6 +10233,171 @@
         "能解释 SIGTERM 到 SIGKILL 的升级策略，以及 std 的 kill 为何不够用",
         "完成跟练至少两项（信号升级、输出截断、进程组实验）"
       ]
+    },
+    {
+      "dayNumber": 53,
+      "weekNumber": 8,
+      "title": "Linux namespace：unshare、setns 与 /proc/self/ns",
+      "lessonDate": "2026-12-17",
+      "goal": "说清八类 namespace 各隔离什么、clone/unshare/setns 三条路径的差别，并用 /proc/self/ns 的 inode 判断两个进程是否同属一个 namespace。",
+      "summary": "namespace 是给全局资源换一份私有视图：inode 相同即同 ns，user ns 是无特权隔离的钥匙，pid ns 只对子进程生效。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "八类 namespace",
+              "minutes": "12 分钟",
+              "detail": "读第 1 节：mnt/uts/ipc/pid/net/user/cgroup/time 各隔离什么，与 cgroup 的分工"
+            },
+            {
+              "label": "三条路径",
+              "minutes": "15 分钟",
+              "detail": "读第 2 节：clone flags、unshare、setns 的差别，继承与生命周期，pid/net/mnt 三个特殊脾气"
+            },
+            {
+              "label": "user ns 与 Rust 落点",
+              "minutes": "13 分钟",
+              "detail": "读第 3 节：uid 映射、假 root、创建顺序，以及 pre_exec 为什么标 unsafe"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "20 分钟",
+              "detail": "照示例读 /proc/self/ns 并验证子进程继承，cargo run 对照预期，再做跟练与自测"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. namespace 是什么：给全局资源换一份私有视图"
+        },
+        {
+          "kind": "paragraph",
+          "text": "先把第 50 天的账分清：cgroup 管「用多少」（限额与用量），namespace 管「看见什么」（视图隔离）。namespace 把一类全局资源包成一份独立实例，进程只能看到自己那份里的对象，看不见也摸不着别份的。容器就是 namespace（视图）加 cgroup（限额）加 seccomp（系统调用过滤）等一摞机制的组合，没有任何一层单独叫「容器」。内核目前有八类 namespace，每类对应 clone 的一个 CLONE_NEW* flag："
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "mnt（CLONE_NEWNS）：挂载点视图。进程看到的文件系统树可以与宿主不同，chroot/pivot_root 都建立在它之上。注意 flag 名是 NEWNS 不是 NEWMNT，历史包袱。",
+            "uts（CLONE_NEWUTS）：主机名与域名。容器里 hostname 与宿主不同就是它。",
+            "ipc（CLONE_NEWIPC）：System V IPC 与 POSIX 消息队列。隔离老式共享内存/信号量。",
+            "pid（CLONE_NEWPID）：pid 编号空间。ns 内的进程从 1 重新编号，看不见 ns 外的进程。脾气最特殊，见第 2 节。",
+            "net（CLONE_NEWNET）：网络栈全套：网卡、路由表、iptables、端口空间。新 net ns 里只有一块默认 down 的 lo，想联网要靠 veth pair 一头插进来、一头留在宿主桥上。",
+            "user（CLONE_NEWUSER）：uid/gid 映射与 capability 作用域。ns 内的 uid 0 可以映射成宿主的普通用户，这是无特权容器的根基，见第 3 节。",
+            "cgroup（CLONE_NEWCGROUP）：cgroup 视图，进程看到的 cgroup 路径以自己所在的 cgroup 为根，看不见上层结构。纯视图，不改限额本身。",
+            "time（CLONE_NEWTIME，内核 5.6 起）：CLOCK_MONOTONIC 与 CLOCK_BOOTTIME 的偏移。可以让容器里 uptime 从零算起，CLOCK_REALTIME（墙上时钟）不在隔离之列。"
+          ]
+        },
+        {
+          "kind": "paragraph",
+          "text": "怎么判断两个进程在不在同一个 namespace？看 /proc/<pid>/ns/ 下的符号链接：每个链接目标形如 mnt:[4026531840]，方括号里是这个 namespace 实例的 inode 号。两个进程某类的 inode 相同，就是同属一个该类 namespace；不同，就是两份。这也是 lsns、nsenter 等工具背后的原理，示例代码就是把这件事写成 Rust。你还会看到 pid_for_children 与 time_for_children 两个多出来的链接：它们表示「将来子进程会进入的」pid/time ns，因为这两类 ns 对调用者自己不立即生效（下节讲）。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 三条路径：clone、unshare、setns"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "clone 带 CLONE_NEW*：创建子进程的同时让它进入新 ns。容器运行时（runc 等）走这条：父进程 clone 出子进程，子进程在新 ns 里做挂载、配网络，最后 exec 目标程序。C 里你写的 clone() 包装就是它，Rust 里没有标准库对应物，要走 nix/libc 或自己 fork 后 unshare。",
+            "unshare(CLONE_NEW*)：让调用者自己脱离当前 ns、进入新的一份，不创建新进程。unshare 命令行工具就是它的壳。关键推论：沙箱运行器绝不能在自己身上 unshare——那会把运行器自己关进笼子；要么 fork 后在子进程里 unshare 再 exec，要么 clone 时带 flag。",
+            "setns(fd, type)：加入一个已存在的 ns。fd 来自打开 /proc/<pid>/ns/<type>。nsenter 工具、以及把进程塞进已有容器网络里调试，走的都是 setns。打开的 ns fd 本身也是一份引用：哪怕 ns 里最后一个进程退出，只要 fd 还开着（或 ns 文件被 bind mount 钉住），这份 ns 就不会被销毁——这是「空 net ns 预先建好、进程后进」的实现方式。",
+            "继承规则：fork/clone 不带 NEW* flag 时，子进程继承父进程的全部 ns（示例要验证的正是这点）；exec 不改变 ns。所以隔离必须在 exec 目标程序之前布置好，程序跑起来后再想关就晚了。"
+          ]
+        },
+        {
+          "kind": "paragraph",
+          "text": "三类 ns 的脾气要单独记。pid ns 只对子进程生效：unshare(CLONE_NEWPID) 后你自己仍在旧 pid ns 里，你 fork 出的孩子才是新 ns 的 pid 1。pid 1 是 ns 的 init：它负责收养并回收 ns 内的孤儿僵尸（呼应第 52 天），且它一死，内核会给 ns 内所有进程发 SIGKILL 整锅端；同时 pid 1 默认忽略大多数信号（只有装了 handler 的才投递），所以拿普通程序当 pid 1 时 SIGTERM 可能杀不掉它，容器里 tini/dumb-init 这类小 init 就是来补这个位的。net ns 的脾气是「干净得过分」：新 ns 里 lo 默认 down、没有路由、没有 DNS 配置，ping 127.0.0.1 都不通，要先把 lo 拉起来。mnt ns 的脾气在挂载传播：默认挂载可能是 shared 的，你在 ns 内 mount 会传播回宿主（反之亦然），所以进新 mnt ns 后第一件事是把根挂载改成 private（mount --make-rprivate /），再做 pivot_root 换根；chroot 只是改路径解析的起点，不换挂载树，有 CAP_SYS_CHROOT 就能逃，pivot_root 才是正经换根。"
+        },
+        {
+          "kind": "heading",
+          "text": "3. user namespace：无特权隔离的钥匙与它的代价"
+        },
+        {
+          "kind": "paragraph",
+          "text": "其余七类 ns 的创建通常需要 CAP_SYS_ADMIN（即 root），唯独 user ns 允许普通用户创建。机制是映射：新 user ns 里有一张 uid 映射表，ns 内的 uid 0（假 root）对应宿主的某个普通 uid（比如你的 1000），ns 内进程以为自己是 root、拥有全套 capability，但这些 capability 只在该 user ns 及其子 ns 内有效，落到宿主资源上时内核按映射后的真实 uid 鉴权。于是普通用户可以先 unshare(CLONE_NEWUSER) 拿到「ns 内 root」，再凭这份 capability 创建 mnt/net/pid 等其余 ns——顺序必须是 user 在先，这就是 rootless 容器（podman rootless、gVisor 的部分模式）的原理。映射表通过写 /proc/<pid>/uid_map 与 gid_map 设置（写 gid_map 前要先往 setgroups 写 deny，防提权绕过），unshare --user --map-root-user 把这套都替你做了，跟练里亲手试。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "代价一：攻击面。user ns 把大量原本只有 root 能碰的内核代码路径（挂载各种文件系统、配网络）暴露给普通用户，历史上多个提权漏洞出在这里，所以不少发行版默认关掉无特权 user ns（kernel.unprivileged_userns_clone 或 user.max_user_namespaces=0）。跟练若报 Operation not permitted，先查这两个开关，那不是你的错。",
+            "代价二：映射的别扭。ns 内 uid 0 创建的文件，在宿主上属主是你自己；ns 里没映射的 uid 显示为 nobody。读 Firecracker jailer 时会看到它不走 user ns、而是真 root 启动后降权到专用 uid 再 chroot——两种路线各有取舍，毕业项目选哪条要能说清理由。",
+            "Rust 落点：std 没有 namespace API。做法是 CommandExt::pre_exec 闭包里调 nix::sched::unshare（或 libc::unshare）——pre_exec 在 fork 后、exec 前的子进程里跑，正是布置 ns 的位置；它标 unsafe 的原因第 52 天说过：fork 后的子进程只能调异步信号安全的函数，unshare 本身是系统调用没问题，但闭包里分配内存、格式化字符串、拿锁都可能在多线程父进程的副本里死锁。另一条稳妥路线是专用 helper 进程：运行器 spawn 一个单线程小助手，助手 unshare 后 exec 目标，运行器只管 wait——很多沙箱就是这么分工的。"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "借用检查器报错读法：示例里 parse_inode(&text) 返回的 u64 是拷贝出来的值，不借 text，所以 text 随后 drop 没问题。若你把 parse 写成返回 &str 切片再存进 map，编译器会报 text does not live long enough——切片借的是循环里临时的 PathBuf 文本。解法和第 4 天一样：要长期持有就 to_owned 成 String 或解析成数值，别跟生命周期硬拗。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：读 /proc/self/ns，验证子进程继承（零外部 crate）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "示例做三件事：列出自己全部 namespace 的 inode；spawn 一个 sleep 子进程，逐类比对 inode，断言它继承了父进程的全部 ns；再看 pid 1 的 pid ns 与我们的是否相同（容器里可能相同，所以只打印不断言）。这套「读 inode 比对」就是以后调试沙箱隔离是否生效的第一把尺子：目标进程的 mnt/net inode 与宿主相同，说明隔离根本没布置上。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "src/main.rs：namespace inode 读取与继承验证",
+          "code": "use std::collections::BTreeMap;\nuse std::fs;\nuse std::path::Path;\nuse std::process::{Child, Command, Stdio};\nuse std::thread;\nuse std::time::Duration;\n\n/// 读 /proc/<pid>/ns/ 下每个符号链接，解析成 类型 -> inode。\n/// 链接目标长这样：mnt:[4026531840]，方括号里是该 namespace 的 inode 号，\n/// 两个进程某类 inode 相同，就说明它们在同一个该类 namespace 里。\nfn namespaces_of(pid: u32) -> std::io::Result<BTreeMap<String, u64>> {\n    let dir = format!(\"/proc/{pid}/ns\");\n    let mut map = BTreeMap::new();\n    for entry in fs::read_dir(&dir)? {\n        let entry = entry?;\n        let name = entry.file_name().to_string_lossy().into_owned();\n        // read_link 只读链接本身，不跟随；目标不是真实文件路径\n        let target = fs::read_link(entry.path())?;\n        let text = target.to_string_lossy();\n        if let Some(inode) = parse_inode(&text) {\n            map.insert(name, inode);\n        }\n    }\n    Ok(map)\n}\n\n/// 从 \"mnt:[4026531840]\" 里抠出 4026531840。\nfn parse_inode(target: &str) -> Option<u64> {\n    let inside = target.split('[').nth(1)?.strip_suffix(']')?;\n    inside.parse().ok()\n}\n\nfn main() -> std::io::Result<()> {\n    let me = std::process::id();\n    let mine = namespaces_of(me)?;\n    println!(\"self pid={me}, {} namespaces:\", mine.len());\n    for (kind, inode) in &mine {\n        println!(\"  {kind:<7} inode={inode}\");\n    }\n\n    // spawn 一个 sleep 子进程：namespace 默认从父进程继承，\n    // 所以它每一类的 inode 都应与我们相同。\n    let mut child: Child = Command::new(\"sleep\")\n        .arg(\"2\")\n        .stdout(Stdio::null())\n        .spawn()?;\n    thread::sleep(Duration::from_millis(100)); // 等它 exec 完再读 /proc\n\n    let child_ns = namespaces_of(child.id())?;\n    let shared = mine\n        .iter()\n        .filter(|(kind, inode)| child_ns.get(*kind) == Some(inode))\n        .count();\n    println!(\n        \"child pid={} shares {shared}/{} namespaces with parent\",\n        child.id(),\n        mine.len()\n    );\n    assert_eq!(shared, mine.len(), \"子进程应继承父进程的全部 namespace\");\n\n    // 对照：/proc/1 是 init，它的 pid namespace 往往与我们不同\n    // （在容器里我们可能就是 pid 1 或与它同 ns，所以只打印不断言）。\n    if Path::new(\"/proc/1/ns\").exists() {\n        if let Ok(init_ns) = namespaces_of(1) {\n            println!(\n                \"pid 1: pid-ns inode={:?}, ours={:?}, same={}\",\n                init_ns.get(\"pid\"),\n                mine.get(\"pid\"),\n                init_ns.get(\"pid\") == mine.get(\"pid\")\n            );\n        }\n    }\n\n    child.kill()?;\n    let status = child.wait()?;\n    println!(\"child reaped: code={:?}\", status.code());\n    Ok(())\n}"
+        },
+        {
+          "kind": "callout",
+          "text": "运行方法：cargo new day53 后把代码放入 src/main.rs，cargo run。预期输出：先列出 self 的 namespace 清单（新内核 10 行，含 pid_for_children/time_for_children；老内核行数略少），然后 child shares N/N namespaces with parent（N 与清单行数一致），pid 1 一行打印 same=true 或 false（取决于你是否在容器里），最后 child reaped: code=None（sleep 被 SIGKILL，呼应第 52 天）。inode 数字每台机器不同，看的是相等关系。再跑 cargo clippy -- -D warnings 应零警告。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 组合拳：namespace 只是沙箱的一层"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "单有 ns 不构成安全边界：内核是共享的，ns 只改视图；进程仍能发全部系统调用、吃满 CPU/内存、读没被 mnt ns 挡住的路径。完整沙箱 = ns（视图）+ cgroup（限额，第 50 天）+ seccomp（系统调用白名单）+ capability 全丢 + no_new_privs + rlimit + 只读根文件系统。后面几天逐层补。",
+            "与 microVM 对照：Firecracker 靠 KVM 给 guest 一台独立机器（独立内核），jailer 只负责把 VMM 进程本身关进 chroot+降权+rlimit 的笼子；纯容器沙箱（如 gVisor 的 Sentry 之外、或 runsc 的 gofer）则全靠 ns 这一摞。读源码时先分清：这层隔离挡的是谁、靠什么挡。",
+            "调试三件套：lsns 看系统里有哪些 ns、nsenter -t <pid> -n 进目标 net ns 查网络、readlink /proc/<pid>/ns/* 比 inode。示例代码就是把第三件套程序化了。"
+          ]
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "命令行亲手建 ns：先 readlink /proc/self/ns/user /proc/self/ns/mnt 记下宿主 inode；再跑 unshare --user --map-root-user --mount sh，在里面 id（应显示 uid=0）、readlink 同两个链接（inode 应全变），然后 mount -t tmpfs tmpfs /tmp 并在 /tmp 建文件，exit 后回宿主确认该文件不存在。若 unshare 报 Operation not permitted，查 sysctl kernel.unprivileged_userns_clone 与 user.max_user_namespaces，记录结果即可。",
+            "试 pid 与 net 的脾气：unshare --user --map-root-user --pid --fork --mount-proc sh 里 ps aux，应只看到 sh 与 ps 自己、且 sh 的 pid 为 1（注意必须 --fork，不带的话你自己不在新 pid ns 里，想想为什么）；另开 unshare --user --map-root-user --net sh 里 ip link（只有 down 的 lo）、ping -c1 127.0.0.1（应不通），ip link set lo up 后再 ping（应通）。",
+            "把示例改成命令行工具：接受一个 pid 参数，打印该进程与自己逐类 ns 的 same/different 对照表。用它查一个 sleep 子进程（应全 same），再查 unshare --user --map-root-user --mount sleep 30 的 pid（user/mnt 应 different，其余 same）。"
+          ],
+          "verification": "三项都完成：mnt 实验里 tmpfs 文件宿主不可见、inode 前后不同；pid 实验里 sh 为 pid 1 且 ps 看不到宿主进程，能说清 --fork 的必要性；net 实验里 lo 拉起前后 ping 结果相反；对照工具对两种目标进程的 same/different 与预期一致。cargo clippy -- -D warnings 零警告。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "cgroup 与 namespace 的分工是什么？为什么说单有 namespace 不构成沙箱？",
+          "a": "cgroup 管用量（限额与计量），namespace 管视图（能看见哪些全局资源实例）。单有 ns 时内核仍共享：进程能发全部系统调用、吃满资源、访问未被挡住的路径。完整沙箱还要 cgroup 限额、seccomp 过滤、丢 capability、no_new_privs、rlimit 等组合。"
+        },
+        {
+          "q": "怎么判断两个进程是否在同一个 mnt namespace？",
+          "a": "比 /proc/<pid>/ns/mnt 符号链接目标里的 inode 号：形如 mnt:[4026531840]，inode 相同即同属一个 mnt ns，不同即两份。lsns/readlink 都是这个原理。"
+        },
+        {
+          "q": "clone 带 CLONE_NEW*、unshare、setns 三条路径各用在什么场景？",
+          "a": "clone 带 flag：创建子进程同时进新 ns，容器运行时走这条。unshare：调用者自己换到新 ns，不建进程；沙箱运行器不能对自己 unshare，要在 fork 后的子进程里做。setns：凭 /proc/<pid>/ns/* 的 fd 加入已存在的 ns，nsenter 与预建空 ns 后进人走这条。"
+        },
+        {
+          "q": "为什么 unshare(CLONE_NEWPID) 后自己看不到 pid 变化，必须再 fork？pid 1 有什么特殊职责与风险？",
+          "a": "pid ns 只对子进程生效，调用者留在旧 ns，fork 出的孩子才是新 ns 的 pid 1。pid 1 要收养并回收 ns 内孤儿僵尸；它一死内核 SIGKILL 整 ns；它默认忽略未装 handler 的信号，普通程序当 pid 1 可能杀不掉，所以容器常用 tini 等小 init。"
+        },
+        {
+          "q": "user namespace 为什么是无特权容器的钥匙？顺序与代价是什么？",
+          "a": "其余 ns 创建需 CAP_SYS_ADMIN，唯 user ns 普通用户可建：ns 内 uid 0 映射为宿主普通 uid，capability 只在 ns 内有效。先建 user ns 拿到 ns 内 root，再建 mnt/net/pid 等，顺序不可反。代价是把大量内核路径暴露给普通用户、历史上出过提权漏洞，不少发行版默认禁用无特权 user ns。"
+        }
+      ],
+      "checklist": [
+        "能逐类说清八类 namespace 隔离什么，并与 cgroup 的分工对照",
+        "示例 cargo run 输出 child shares N/N，clippy 零警告",
+        "能区分 clone flags / unshare / setns 三条路径及各自场景",
+        "能解释 pid ns 只对子进程生效、net ns 里 lo 默认 down、mnt ns 要先改 private 传播",
+        "完成跟练至少两项（mnt 隔离、pid/net 脾气、inode 对照工具）"
+      ]
     }
   ]
 }
