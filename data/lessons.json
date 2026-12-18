@@ -10398,6 +10398,166 @@
         "能解释 pid ns 只对子进程生效、net ns 里 lo 默认 down、mnt ns 要先改 private 传播",
         "完成跟练至少两项（mnt 隔离、pid/net 脾气、inode 对照工具）"
       ]
+    },
+    {
+      "dayNumber": 54,
+      "weekNumber": 8,
+      "title": "seccomp 系统调用过滤：BPF 裁决与 no_new_privs",
+      "lessonDate": "2026-12-18",
+      "goal": "说清 seccomp 在沙箱分层中的位置、过滤器的裁决方式与不可撤销性，并亲手用 classic BPF 拦下一个系统调用。",
+      "summary": "seccomp 在系统调用入口按 BPF 程序裁决：先查 arch、再查调用号；装上摘不掉且 exec 后保留，所以只能装在子进程侧，生产用白名单。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "沙箱分层",
+              "minutes": "10 分钟",
+              "detail": "读第 1 节：namespace 管视图、cgroup 管用量、seccomp 管能发哪些系统调用"
+            },
+            {
+              "label": "裁决机制",
+              "minutes": "15 分钟",
+              "detail": "读第 2 节：seccomp_data、classic BPF 指令、六种裁决动作与参数指针陷阱"
+            },
+            {
+              "label": "安装顺序",
+              "minutes": "12 分钟",
+              "detail": "读第 3 节：no_new_privs、不可撤销、fork/exec 继承与叠加规则"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "23 分钟",
+              "detail": "照示例在子进程装过滤器拦 getuid，cargo run 对照预期，再做跟练与自测"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. seccomp 管什么：给系统调用入口装一道闸门"
+        },
+        {
+          "kind": "paragraph",
+          "text": "把前几天学的层叠起来看：namespace 改视图（第 53 天），cgroup 限用量（第 50 天），capability 决定特权操作能不能做，seccomp 则守在系统调用入口上——进程每发一次系统调用，内核先跑一遍你装的过滤器程序，由它裁决这次调用放行、报错还是直接杀进程。内核有 300 多个系统调用，普通程序日常只用其中几十个；被攻陷的进程想 mount、想 ptrace 别人、想加载内核模块，靠的都是那些平时用不上的调用。seccomp 的价值就是把攻击面从全部调用砍到白名单那一小撮，Docker 的默认 profile、Chrome 的渲染进程沙箱、Firecracker 给 VMM 线程装的过滤器，都是这一层。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "两种模式：SECCOMP_MODE_STRICT 只放行 read/write/exit/sigreturn 四个调用，太严，只适合纯计算的极小进程；SECCOMP_MODE_FILTER 是正经用法，用 classic BPF 程序逐调用裁决，本课讲这个。",
+            "与 capability 的分工：capability 是身份侧的（这个进程有没有 CAP_SYS_ADMIN），seccomp 是调用侧的（这个调用号许不许发），两者独立叠加。丢光 capability 的进程仍能发全部无特权调用，seccomp 补的正是这一刀。",
+            "与 Landlock/LSM 的分工：seccomp 只看调用号和标量参数，看不见路径字符串指向什么（第 2 节的陷阱）；按路径做访问控制是 Landlock、AppArmor 这类 LSM 的活。沙箱里常是 seccomp 砍调用面、Landlock 限文件面，两层一起上。",
+            "C 背景对照：你熟悉的 ptrace 也能在调用入口拦截，但每次调用都要停下来通知父进程、上下文切换两回，慢且竞态多；seccomp 过滤器在内核里直接跑 BPF，零切换，这就是它取代 ptrace 做沙箱的原因。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 过滤器怎么裁决：seccomp_data 与 classic BPF"
+        },
+        {
+          "kind": "paragraph",
+          "text": "每次系统调用进内核，内核把这次调用的元信息填进一个 struct seccomp_data 交给 BPF 程序：nr 是系统调用号（偏移 0），arch 是调用的架构标识（偏移 4），后面是 instruction_pointer 和 args[6] 六个参数。BPF 程序是 classic BPF（就是 tcpdump 过滤器那套指令集，不是 eBPF）：只能读 seccomp_data 里的字段、做比较和跳转、最后 return 一个 32 位裁决值。高 16 位是动作，低 16 位是附加数据。示例里的 7 条指令就是最小可用过滤器：先比 arch、再比 nr、最后 return。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "SECCOMP_RET_ALLOW（0x7fff0000）：放行，调用照常执行。",
+            "SECCOMP_RET_ERRNO（0x00050000 | errno）：不执行，内核直接回 -errno，libc 转成 -1 并置 errno。示例用它回 EPERM。好处是程序不死、好调试；风险是程序可能没料到这个调用会失败，走了未测试的错误路径。",
+            "SECCOMP_RET_KILL_PROCESS（0x80000000）：整进程 SIGSYS 杀掉。白名单外的调用出现即视为被攻陷或配置错误，生产沙箱常用它做默认动作；代价是白名单漏一个调用程序就当场暴毙，调试期先用 ERRNO 或 LOG 摸清真实调用集再切。",
+            "其余动作：KILL_THREAD 只杀当前线程（老式默认，危险：锁可能被带走）、TRAP 发 SIGSYS 让进程自己的 handler 处理、LOG 放行但记审计日志（摸白名单的神器）、USER_NOTIF 把裁决外包给 supervisor 进程经 fd 回答（能做 seccomp 本身做不了的路径检查，但 supervisor 必须防 TOCTOU）。",
+            "arch 必须第一个查：x86_64 进程可以发 32 位兼容模式的调用（int 0x80 或 x32 ABI），调用号是另一套表。只查 nr 不查 arch，攻击者换个入口就能把你的黑名单绕过去。示例 arch 不符直接 KILL_PROCESS，就是这个道理。"
+          ]
+        },
+        {
+          "kind": "paragraph",
+          "text": "参数检查的陷阱要记死：args 里是寄存器原值，标量参数（fd、flags、长度）可以直接比；但指针参数（比如 openat 的路径字符串指针）只是个用户态地址，BPF 在内核里解引用它时，另一个线程可以同时改掉那块内存——检查时是 /tmp，真正执行时已经变成 /etc，这就是经典的 TOCTOU 竞态。所以 seccomp 永远不能用来做路径白名单，谁这么写谁留洞；要按路径管控，用 Landlock 或 USER_NOTIF 加 supervisor 的小心处理。"
+        },
+        {
+          "kind": "heading",
+          "text": "3. 安装顺序与不可撤销：装上就摘不掉"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "安装入口两个：prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) 或 seccomp(2) 系统调用（后者多出 TSYNC 等 flag，能把过滤器同步到同进程全部线程）。没有 CAP_SYS_ADMIN 时，必须先 prctl(PR_SET_NO_NEW_PRIVS, 1)：承诺 exec 后不获得新特权（setuid 程序不再提权），内核才允许无特权进程装过滤器，否则 EACCES。示例就是这个顺序。",
+            "不可撤销、只能收紧：装上之后没有任何接口能摘掉或放宽；再装一个新过滤器是叠加的，每次调用所有过滤器都跑、取最严的裁决。fork 出的子进程继承，exec 后也保留——所以沙箱的布置顺序是 fork 后在子进程里装过滤器、再 exec 目标程序，目标程序从第一条指令起就在笼子里；反过来，运行器本体绝不能装，装了就把自己关死，示例特意 spawn 子进程试验就是这个原因。",
+            "安装时机要晚但不能太晚：过滤器装上后，布置沙箱本身需要的调用（mount、open 配置文件）若不在白名单里就做不了了，所以顺序是先做完 namespace/挂载/开 fd 等布置、最后装 seccomp、再 exec；但也不能等目标程序跑起来再装。Firecracker jailer 与 runc 的 init 流程都是这个次序，读源码时留意 seccomp 那一步卡在 exec 前的哪个位置。",
+            "查一个进程装没装：看 /proc/<pid>/status 的 Seccomp 字段（0 未装、1 strict、2 filter）与 Seccomp_filters 个数。调试沙箱时它和第 53 天的 ns inode 一样，是先看的两样东西。"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "unsafe 边界读法：示例手写了 sock_filter/sock_fprog 两个 repr(C) 结构体（第 45 天的布局纪律：字段顺序与对齐必须与内核逐字节一致，len 是指令条数不是字节数）。SockFprog 里的裸指针指向栈上的 prog 数组，安全性靠一条时序：prctl 调用期间 prog 存活，内核把指令拷贝进内核后不再引用用户态指针，所以调用返回后 prog 随便 drop。prctl 是变参函数，Rust 里声明为 fn prctl(option: c_int, ...) 才能传不同个数的参数，传参类型必须与 man 页一致，编译器帮不了你核对——这正是第 46 天 FFI 纪律的又一例。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：子进程装过滤器，拦下 getuid（零外部 crate）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "示例做三件事：父进程先正常调 getuid；spawn 自己带 child 参数当子进程，子进程置 no_new_privs、装上 7 条 BPF 指令的过滤器，再发 getuid，应被拦成 -1/EPERM，而 write 与 exit 不在拦截之列所以打印和退出照常；父进程最后再调 getuid 仍成功，证明过滤器只留在子进程里。注意这是教学用的黑名单（只拦一个、其余放行），生产沙箱必须反过来：默认 KILL 或 ERRNO，只放行白名单——黑名单永远列不全危险调用。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "src/main.rs：classic BPF 过滤器拦 getuid",
+          "code": "//! seccomp 最小示例：只在子进程里装过滤器，拦下 getuid 这一个系统调用。\n//! 父进程 spawn 自己（带 child 参数），子进程装完过滤器后再调 getuid，\n//! 应拿到 -1 / EPERM；父进程不受影响。零外部 crate，FFI 声明手写。\n\nuse std::ffi::{c_int, c_long, c_uint, c_void};\nuse std::process::Command;\n\n// ---- 架构相关的常量：seccomp_data.arch 与系统调用号都随架构变 ----\n// AUDIT_ARCH_* 见 linux/audit.h；getuid 号见各架构 unistd 表。\n#[cfg(target_arch = \"x86_64\")]\nconst AUDIT_ARCH: u32 = 0xC000_003E;\n#[cfg(target_arch = \"x86_64\")]\nconst SYS_GETUID: u32 = 102;\n\n#[cfg(target_arch = \"aarch64\")]\nconst AUDIT_ARCH: u32 = 0xC000_00B7;\n#[cfg(target_arch = \"aarch64\")]\nconst SYS_GETUID: u32 = 174;\n\n// ---- classic BPF 指令编码（linux/filter.h / linux/bpf_common.h）----\nconst BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS：从 seccomp_data 偏移处读一个 u32\nconst BPF_JMP_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K：与常数相等则跳 jt，否则跳 jf\nconst BPF_RET_K: u16 = 0x06; // BPF_RET | BPF_K：返回常数作为裁决\n\n// seccomp 裁决（linux/seccomp.h）：高 16 位是动作，低 16 位是附加数据\nconst SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;\nconst SECCOMP_RET_ERRNO: u32 = 0x0005_0000; // 低 16 位填 errno\nconst SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;\nconst EPERM: u32 = 1;\n\n// prctl 选项（linux/prctl.h）与 seccomp 模式（linux/seccomp.h）\nconst PR_SET_NO_NEW_PRIVS: c_int = 38;\nconst PR_SET_SECCOMP: c_int = 22;\nconst SECCOMP_MODE_FILTER: c_uint = 2;\n\n// seccomp_data 布局：nr 在偏移 0，arch 在偏移 4（后面是 instruction_pointer 与 args[6]）\nconst OFFSET_NR: u32 = 0;\nconst OFFSET_ARCH: u32 = 4;\n\n/// struct sock_filter：一条 classic BPF 指令，必须与内核布局逐字节一致。\n#[repr(C)]\n#[derive(Clone, Copy)]\nstruct SockFilter {\n    code: u16,\n    jt: u8,\n    jf: u8,\n    k: u32,\n}\n\n/// struct sock_fprog：指令数组的胖指针，len 是条数不是字节数。\n#[repr(C)]\nstruct SockFprog {\n    len: u16,\n    filter: *mut SockFilter,\n}\n\nunsafe extern \"C\" {\n    fn prctl(option: c_int, ...) -> c_int;\n    fn getuid() -> c_uint;\n    fn syscall(num: c_long, ...) -> c_long;\n    fn __errno_location() -> *mut c_int;\n}\n\nfn errno() -> c_int {\n    // SAFETY: __errno_location 返回本线程 errno 的地址，解引用读一个 c_int 安全。\n    unsafe { *__errno_location() }\n}\n\nfn install_filter() -> std::io::Result<()> {\n    // 过滤器逻辑（自上而下）：\n    //   arch 不是本机架构 -> KILL_PROCESS（防 32 位兼容模式绕过，见正文）\n    //   nr == getuid      -> ERRNO(EPERM)\n    //   其余              -> ALLOW（教学用黑名单；生产应反过来做白名单）\n    let mut prog = [\n        SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFFSET_ARCH },\n        SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: AUDIT_ARCH },\n        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS },\n        SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFFSET_NR },\n        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: SYS_GETUID },\n        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | EPERM },\n        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },\n    ];\n    let fprog = SockFprog {\n        len: prog.len() as u16,\n        filter: prog.as_mut_ptr(),\n    };\n\n    // SAFETY: 两次 prctl 的参数按 man prctl(2) / seccomp(2) 构造；\n    // fprog 与 prog 在调用期间存活，内核会把指令拷贝进内核，不留用户态指针。\n    let rc = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };\n    if rc != 0 {\n        return Err(std::io::Error::last_os_error());\n    }\n    // SAFETY: 同上；没有 CAP_SYS_ADMIN 时必须先置 NO_NEW_PRIVS，否则这一步 EACCES。\n    let rc = unsafe {\n        prctl(\n            PR_SET_SECCOMP,\n            SECCOMP_MODE_FILTER,\n            &fprog as *const SockFprog as *const c_void,\n            0,\n            0,\n        )\n    };\n    if rc != 0 {\n        return Err(std::io::Error::last_os_error());\n    }\n    Ok(())\n}\n\nfn run_child() -> std::io::Result<()> {\n    // SAFETY: getuid 无参数、无副作用，返回值即真实 uid。\n    let before = unsafe { getuid() };\n    println!(\"child: before filter, getuid() = {before}\");\n\n    install_filter()?;\n    println!(\"child: seccomp filter installed (getuid -> EPERM)\");\n\n    // 探针不用 getuid() 包装而用 syscall(2) 直发：glibc 的 getuid 假定它永不失败，\n    // 被拦时只回 -1 却不置 errno（实测 errno 仍是 0）；syscall() 包装会老实置 errno。\n    // SAFETY: SYS_GETUID 无参数，syscall 直发与调 getuid 进内核的是同一个调用号。\n    let after = unsafe { syscall(SYS_GETUID as c_long) };\n    let err = errno();\n    println!(\"child: after filter, syscall(getuid) = {after}, errno = {err} (EPERM = 1)\");\n    assert_eq!(after, -1, \"被 seccomp 拦下的调用应返回 -1\");\n    assert_eq!(err, EPERM as c_int, \"errno 应是我们写进裁决里的 EPERM\");\n    println!(\"child: blocked as expected; write/exit still allowed, so this line prints\");\n    Ok(())\n}\n\nfn main() -> std::io::Result<()> {\n    if std::env::args().nth(1).as_deref() == Some(\"child\") {\n        return run_child();\n    }\n\n    // SAFETY: getuid 无参数、无副作用。\n    let uid = unsafe { getuid() };\n    println!(\"parent: getuid() = {uid} (no filter here)\");\n\n    // spawn 自己当子进程：过滤器只装在子进程里，且装上就摘不掉、exec 后仍在，\n    // 所以绝不能在运行器本体上试验——这正是沙箱把过滤器放在子进程侧的原因。\n    let exe = std::env::current_exe()?;\n    let status = Command::new(exe).arg(\"child\").status()?;\n    println!(\"parent: child exited with {status}\");\n    assert!(status.success(), \"子进程应正常退出\");\n\n    // SAFETY: 同上；父进程的 getuid 仍应成功，证明过滤器没有传染回来。\n    let uid_again = unsafe { getuid() };\n    println!(\"parent: getuid() still = {uid_again}; filter stayed in the child\");\n    assert_eq!(uid, uid_again);\n    Ok(())\n}\n"
+        },
+        {
+          "kind": "callout",
+          "text": "运行方法：cargo new day54 后把代码放入 src/main.rs，cargo run。预期输出六行：parent getuid 等于你的 uid、child 装过滤器前 getuid 同值、installed 一行、after filter 一行显示 syscall(getuid) = -1 且 errno = 1、blocked as expected 一行、parent 最后 getuid 仍同值（在容器里以 root 跑时 uid 为 0）。再跑 cargo clippy -- -D warnings 应零警告。探针为什么用 syscall() 直发而不用 getuid() 包装：glibc 的 getuid 假定它永不失败，被拦时只回 -1 却不置 errno（本机实测 errno 仍是 0），syscall() 包装才老实置 errno——libc 包装的隐含假设在 seccomp 面前会露馅，这是个值得记住的坑。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 白名单怎么定、Rust 生态怎么选"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "白名单从真实调用集长出来：先用 SECCOMP_RET_LOG 或 strace -f 跑一遍目标程序的正常路径，收集实际用到的调用号，逐个审（这个调用为什么需要、参数要不要限），再切成默认 ERRNO、最后默认 KILL。凭感觉写白名单必然漏掉 futex、rt_sigreturn、mmap 这类运行时命脉，程序一启动就被杀。",
+            "参数级收紧是第二刀：比如 ioctl 只放行少数 cmd、socket 只放行 AF_INET/AF_UNIX、clone 不许带 CLONE_NEWUSER。标量参数能查就查，指针参数不查（TOCTOU，见第 2 节）。",
+            "Rust 生态：手写 BPF 只适合学习。生产用 libseccomp 的绑定（libseccomp crate，规则用调用名写、自动处理 arch）或 Firecracker 团队的 seccompiler（纯 Rust，把 JSON 规则编译成 BPF，专为 VMM 场景）。读 Firecracker 源码时 seccompiler 的规则文件就是现成的白名单教材：看它给 vCPU 线程和 API 线程分别放行了什么、为什么分开。",
+            "与毕业项目的接法：极简沙箱运行器（选项 A）的子进程布置顺序现在齐了——fork、unshare namespace（第 53 天）、挂载与 pivot_root、丢 capability、置 no_new_privs、装 seccomp 白名单、exec 目标；父进程侧用 cgroup 限额（第 50 天）加超时回收（第 52 天）。明天项目实操就把这条链串起来。"
+          ]
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "改裁决动作：把示例的 SECCOMP_RET_ERRNO | EPERM 换成 SECCOMP_RET_KILL_PROCESS，cargo run 观察子进程如何被 SIGSYS 杀掉（父进程打印的 status 应显示 signal 31），再换回 ERRNO。想一想：你的沙箱默认动作选哪个、调试期选哪个。",
+            "多拦一个调用：给过滤器加一条比较，把 getpid（x86_64 号 39、aarch64 号 172）也拦成 EPERM。注意 BPF 跳转是相对偏移，加指令后要重算 jt/jf；改完验证 getuid 与 getpid 都被拦、打印仍正常。顺手在子进程装过滤器后读 /proc/self/status，打印 Seccomp 与 Seccomp_filters 两行。",
+            "摸一个真实程序的调用集：strace -f -c ls /tmp（没有 strace 就装或用 strace -f ls 2>&1 | head），数一数 ls 用了多少种系统调用、哪几个你没想到。把这份清单想成白名单草稿：哪些该放、哪些（如 execve 在已 exec 完的进程里）该砍。"
+          ],
+          "verification": "三项都完成：KILL_PROCESS 版子进程死于 SIGSYS 且父进程能报出信号号；双拦截版 getuid/getpid 都回 -1/EPERM、Seccomp 字段为 2；能说出 ls 的调用集里至少三个非直觉的调用及其用途。cargo clippy -- -D warnings 零警告。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "namespace、cgroup、capability、seccomp 四层各管什么？为什么丢光 capability 还不够？",
+          "a": "namespace 管视图（看见哪些资源实例），cgroup 管用量（限额与计量），capability 管特权操作资格，seccomp 管能发哪些系统调用。丢光 capability 后进程仍能发全部无特权调用（mount 的无特权变体、ptrace 同 uid 进程、各种冷门调用），攻击面仍是整个内核接口；seccomp 把调用面砍到白名单那一小撮，补的正是这一刀。"
+        },
+        {
+          "q": "过滤器为什么必须先查 arch 再查 nr？不查 arch 会被怎么绕？",
+          "a": "系统调用号是架构相关的表：x86_64 进程可经 32 位兼容入口（int 0x80/x32）发另一套编号的调用。只查 nr 的黑名单会被换入口绕过——同一个危险调用在兼容表里是另一个号。先查 seccomp_data.arch、不符直接 KILL_PROCESS，才能保证后面比的 nr 是你以为的那张表。"
+        },
+        {
+          "q": "为什么 seccomp 不能用来做路径白名单（比如只许 open /tmp 下的文件）？",
+          "a": "args 里只有路径字符串的用户态指针，BPF 检查时解引用看到的内容，另一个线程可以在检查后、执行前改掉（TOCTOU 竞态）。seccomp 只能可靠地查标量参数（fd、flags、cmd 这类寄存器原值）；路径级管控要用 Landlock/LSM，或 USER_NOTIF 加 supervisor 并小心处理竞态。"
+        },
+        {
+          "q": "装 seccomp 前为什么要先置 PR_SET_NO_NEW_PRIVS？过滤器装上后能摘吗、exec 后还在吗？",
+          "a": "无 CAP_SYS_ADMIN 的进程必须先承诺 exec 不获得新特权（setuid 不再提权），内核才允许它装过滤器，否则 EACCES——防止用过滤器骗过 setuid 程序的安全假设。过滤器不可撤销、只能叠加收紧，fork 继承、exec 保留，所以只能装在 fork 后的子进程侧、exec 目标之前，运行器本体绝不能装。"
+        },
+        {
+          "q": "SECCOMP_RET_ERRNO 与 SECCOMP_RET_KILL_PROCESS 作默认动作各有什么取舍？",
+          "a": "ERRNO 让程序活着、好调试，但程序可能没料到该调用会失败而走未测试的错误路径；KILL_PROCESS 把白名单外调用视为被攻陷或配置错误、当场杀掉最安全，但白名单漏一个运行时命脉调用（如 futex、rt_sigreturn）程序就暴毙。实务是调试期用 LOG/ERRNO 摸清真实调用集，生产切默认 KILL。"
+        }
+      ],
+      "checklist": [
+        "能说清 seccomp 与 namespace/cgroup/capability 的分工，以及 strict 与 filter 两种模式",
+        "示例 cargo run 输出子进程 getuid 被拦为 -1/EPERM、父进程不受影响，clippy 零警告",
+        "能解释先查 arch 的原因、参数指针 TOCTOU 陷阱、no_new_privs 的前置作用",
+        "能说清过滤器不可撤销、fork/exec 继承，以及布置顺序里 seccomp 卡在 exec 前",
+        "完成跟练至少两项（换 KILL_PROCESS、多拦 getpid、strace 摸调用集）"
+      ]
     }
   ]
 }
