@@ -10558,6 +10558,152 @@
         "能说清过滤器不可撤销、fork/exec 继承，以及布置顺序里 seccomp 卡在 exec 前",
         "完成跟练至少两项（换 KILL_PROCESS、多拦 getpid、strace 摸调用集）"
       ]
+    },
+    {
+      "dayNumber": 55,
+      "weekNumber": 8,
+      "title": "项目 4 实操（收官）：极简 top——两次采样算 CPU%，一眼看穿沙箱状态",
+      "lessonDate": "2026-12-19",
+      "goal": "把第 48–54 天的零件装成一个极简 top：spawn 被测子进程、两次采样 /proc 算 CPU%，并同屏读出 RSS、Seccomp、namespace 与 cgroup。",
+      "summary": "CPU% 不是读出来的而是两次采样差出来的：Δ(utime+stime)/CLK_TCK 再除以墙钟间隔；stat 解析必须从最后一个右括号切字段。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "采样原理",
+              "minutes": "10 分钟",
+              "detail": "读第 1 节：为什么 CPU% 必须两次采样、CLK_TCK 与墙钟怎么换算"
+            },
+            {
+              "label": "解析纪律",
+              "minutes": "12 分钟",
+              "detail": "读第 2 节：comm 括号陷阱、VmRSS 与 cgroup memory.current 的区别、进程中途退出的处理"
+            },
+            {
+              "label": "状态同屏",
+              "minutes": "8 分钟",
+              "detail": "读第 3 节：Seccomp 字段、ns inode 对比、cgroup 路径——top 顺手当沙箱体检表"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "30 分钟",
+              "detail": "照示例 cargo run 对照预期输出，再做跟练把单次采样改成每秒刷新"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. CPU% 是差出来的，不是读出来的"
+        },
+        {
+          "kind": "paragraph",
+          "text": "/proc/<pid>/stat 里没有现成的 CPU 百分比，只有累计账：utime（用户态 tick 数，字段 14）和 stime（内核态，字段 15），从进程出生起只增不减。top 显示的 %CPU 是它两次刷新之间算出来的：先记一笔账，过一个墙钟间隔再记一笔，CPU% = Δ(utime+stime) / CLK_TCK / 墙钟秒数 × 100。CLK_TCK 是每秒 tick 数，几乎所有 Linux 上是 100，但别硬编码——用 sysconf(_SC_CLK_TCK) 问内核，示例就是这么做的（第 46 天的 FFI 纪律：只读、无指针、查返回值）。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "口径是「一个核的百分之几」：单线程忙等约 100%，4 线程烧满约 400%。top 默认就是这个口径（按 I 键切换到整机口径）。沙箱限额 cpu.max（第 50 天）管的也是核数口径，两边能直接对照。",
+            "第一次采样没有 %CPU：top 第一帧显示的是自出生以来的平均值，所以刚启动的 top 数字不可信，至少等第二帧。示例先 sleep 100ms 再采第一笔，就是避开进程刚 exec 的启动期。",
+            "采样间隔太短数字会跳：tick 分辨率 10ms，间隔 100ms 时量化误差就是 ±10%。示例用 800ms，误差压到百分之一量级；真 top 默认 3 秒也是这个道理。",
+            "C 背景对照：这和你读 /proc/stat 算整机 CPU 利用率是同一套差分法，只是对象从整机换成单进程；ps 的 %CPU 则是出生至今的平均，长跑进程里它和 top 的瞬时值能差出一个数量级，别混用。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 解析纪律：三个会咬人的细节"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "comm 括号陷阱：stat 第 2 字段是括号包住的进程名，名字里可以有空格甚至右括号（prctl 改名或 exec 一个怪名字的文件即可）。直接 split_whitespace 数下标必然错位；正确做法是找最后一个右括号，从它之后切字段——示例 rsplit(')') 就是这一步。切完后 state 是下标 0，utime/stime 是下标 11/12（总字段号减 3）。",
+            "VmRSS 不是 cgroup 的账：status 里的 VmRSS 是该进程当前驻留物理内存，共享页在每个进程里各算一份；cgroup 的 memory.current（第 50 天）是整组账、共享页只算一次。看单进程泄漏用 VmRSS 趋势，看沙箱有没有超限用 memory.current，别拿前者去对 memory.max。",
+            "进程会中途消失：两次采样之间目标退出，第二次 read 直接 ENOENT。示例用 expect 是因为子进程是自己 spawn 且时长可控；监控任意 pid 时必须把 ENOENT 当正常事件处理（标记已退出、停采），而不是 panic。还有 PID 复用的暗坑：长间隔采样时 pid 可能已被新进程占用，严谨做法是连 starttime（字段 22）一起记、变了就当新进程。",
+            "状态字母要会读：R 运行、S 睡眠、D 不可中断睡眠（等 I/O，杀不掉的那种）、Z 僵尸（第 52 天的 wait 没收）、T 停止。top 里 D 状态扎堆通常意味着存储或网络文件系统卡住。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 顺手做沙箱体检：Seccomp、ns、cgroup 同屏"
+        },
+        {
+          "kind": "paragraph",
+          "text": "项目 4 的验收是「输出指定进程的 CPU / 内存」，但这周后半程学的三层隔离正好可以同屏体检：status 的 Seccomp 字段（0 未装、2 filter，第 54 天）、/proc/<pid>/ns/mnt 的 inode 与自己对比（相同即未隔离，第 53 天）、/proc/<pid>/cgroup 的路径（它在哪本账上，第 50 天）。一个极简 top 加上这三行，就是沙箱运行器的观测面雏形：毕业项目若选极简沙箱运行器，验收时正是拿这几行证明笼子装对了。注意 Seccomp 值取决于运行环境——在已装过滤器的容器或沙箱里跑，子进程继承后会显示 2，这不是 bug，是继承语义在工作。"
+        },
+        {
+          "kind": "callout",
+          "text": "unsafe 边界：本课只有一处 unsafe——sysconf 调用。它不接收指针、只返回 long，安全性不变量只有一条：返回值必须检查 >0 才能当除数（示例 assert 了）。这正是第 43 天的安全抽象形状：unsafe 缩到一行，外面是普通安全代码。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：spawn 忙等子进程，两次采样算 CPU%（零外部 crate）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "父进程 spawn 自己带 workload 参数当被测对象（忙等约 1.6 秒烧满一个核），100ms 后采第一笔、再过 800ms 采第二笔，算出 CPU% 并同屏打印 RSS、Seccomp、mnt ns 对比与 cgroup 路径，最后 wait 收尸（第 52 天的纪律）。运行方法：新建 cargo 工程，把代码放进 src/main.rs，cargo run。预期输出：CLK_TCK = 100，state=R，cpu 一行约 0.77s over 0.80s wall = 96% 上下（95–100 都算对，机器负载不同略有浮动），mnt ns 两边相同，cgroup 一行形如 0::/ 或容器内的路径，子进程正常退出。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "src/main.rs 完整代码（已 cargo run + clippy -D warnings 验证）",
+          "code": "//! 项目 4 收官：极简 top —— spawn 一个忙等子进程当被测对象，\n//! 两次采样 /proc/<pid>/stat 算 CPU%，并读 VmRSS、Seccomp、ns 与 cgroup。\n//! 零外部 crate；sysconf 手写 FFI 拿 CLK_TCK。\n\nuse std::ffi::c_long;\nuse std::fs;\nuse std::process::{Child, Command};\nuse std::thread::sleep;\nuse std::time::{Duration, Instant};\n\nextern \"C\" {\n    fn sysconf(name: i32) -> c_long;\n}\nconst SC_CLK_TCK: i32 = 2; // _SC_CLK_TCK，glibc/musl 均为 2\n\n#[derive(Debug)]\nstruct Sample {\n    state: char,\n    cpu_ticks: u64, // utime + stime，单位 clock tick\n    rss_kb: u64,\n    seccomp: String,\n}\n\nfn read_sample(pid: u32) -> std::io::Result<Sample> {\n    let stat = fs::read_to_string(format!(\"/proc/{pid}/stat\"))?;\n    // comm 在括号里且可能含空格和括号，必须从最后一个 ')' 之后切字段。\n    // ')' 后第一个字段是 state（总字段 3），utime 是总字段 14、stime 是 15，\n    // 所以在切分后的数组里下标分别是 11 和 12。\n    let after = stat.rsplit(')').next().unwrap_or(\"\").trim_start();\n    let f: Vec<&str> = after.split_whitespace().collect();\n    let state = f.first().and_then(|s| s.chars().next()).unwrap_or('?');\n    let utime: u64 = f.get(11).and_then(|s| s.parse().ok()).unwrap_or(0);\n    let stime: u64 = f.get(12).and_then(|s| s.parse().ok()).unwrap_or(0);\n\n    let status = fs::read_to_string(format!(\"/proc/{pid}/status\"))?;\n    let mut rss_kb = 0;\n    let mut seccomp = String::from(\"?\");\n    for line in status.lines() {\n        if let Some(v) = line.strip_prefix(\"VmRSS:\") {\n            rss_kb = v.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);\n        }\n        if let Some(v) = line.strip_prefix(\"Seccomp:\") {\n            seccomp = v.trim().to_string();\n        }\n    }\n    Ok(Sample { state, cpu_ticks: utime + stime, rss_kb, seccomp })\n}\n\nfn ns_inode(pid: &str) -> String {\n    fs::read_link(format!(\"/proc/{pid}/ns/mnt\"))\n        .map(|p| p.to_string_lossy().into_owned())\n        .unwrap_or_else(|_| \"?\".into())\n}\n\nfn workload() {\n    // 忙等约 1.6 秒：单线程烧满一个核，CPU% 应接近 100。\n    let end = Instant::now() + Duration::from_millis(1600);\n    let mut x: u64 = 0;\n    while Instant::now() < end {\n        x = x.wrapping_add(1);\n        std::hint::black_box(x);\n    }\n    println!(\"workload done, x={x}\");\n}\n\nfn main() {\n    if std::env::args().nth(1).as_deref() == Some(\"workload\") {\n        workload();\n        return;\n    }\n    // SAFETY: sysconf 只读系统配置，无指针参数，返回值检查 >0 后才用。\n    let clk_tck = unsafe { sysconf(SC_CLK_TCK) };\n    assert!(clk_tck > 0, \"sysconf(_SC_CLK_TCK) failed\");\n    println!(\"CLK_TCK = {clk_tck} ticks/sec\");\n\n    let exe = std::env::current_exe().expect(\"current_exe\");\n    let mut child: Child = Command::new(exe).arg(\"workload\").spawn().expect(\"spawn workload\");\n    let pid = child.id();\n    println!(\"watching pid={pid}\");\n\n    sleep(Duration::from_millis(100)); // 等子进程进入忙等\n    let t0 = Instant::now();\n    let s0 = read_sample(pid).expect(\"first sample\");\n    sleep(Duration::from_millis(800));\n    let s1 = read_sample(pid).expect(\"second sample\");\n    let wall = t0.elapsed().as_secs_f64();\n\n    let cpu_secs = (s1.cpu_ticks - s0.cpu_ticks) as f64 / clk_tck as f64;\n    let cpu_pct = cpu_secs / wall * 100.0;\n    println!(\"state={} (R=running)  VmRSS={} kB  Seccomp={} (0=未装)\", s1.state, s1.rss_kb, s1.seccomp);\n    println!(\"cpu: {:.2}s over {:.2}s wall = {:.0}% of one core\", cpu_secs, wall, cpu_pct);\n    println!(\"mnt ns: self={} child={} (same = 未隔离)\", ns_inode(\"self\"), ns_inode(&pid.to_string()));\n    let cg = fs::read_to_string(format!(\"/proc/{pid}/cgroup\")).unwrap_or_default();\n    println!(\"cgroup: {}\", cg.trim().lines().next().unwrap_or(\"?\"));\n\n    let status = child.wait().expect(\"wait\");\n    println!(\"child exited: {status}\");\n}\n"
+        },
+        {
+          "kind": "callout",
+          "text": "预期输出对照：cpu 百分比若只有个位数，先查是不是把 CLK_TCK 漏除或墙钟用了毫秒；若 state 是 S，说明子进程没在忙等（多半 workload 参数没传对）；Seccomp 显示 2 说明你当前环境本身已在过滤器内，子进程继承了它。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 跟练任务（30 分钟）"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "把单次采样改成循环刷新：每 500ms 采一笔、打印一行（时刻、state、CPU%、VmRSS），共 6 行；子进程忙等时长相应拉长到 4 秒。验收：CPU% 稳定在 95–100，VmRSS 基本不变。",
+            "给 workload 加一个 sleep 模式（参数 sleep 时睡 4 秒）：验收 CPU% 掉到 0–1%、state 变 S，亲手验证差分法对空闲进程的读数。",
+            "把监控对象改成任意 pid：从命令行参数读 pid，ENOENT 时打印「进程已退出」并正常结束而不是 panic；再用它盯一个 sleep 60 和一个不存在的 pid 各验一次。",
+            "（选做）多开 3 个忙等线程（std::thread::spawn），验收 CPU% 冲到约 300%，并在代码注释里写清为什么能超过 100。"
+          ],
+          "verification": "cargo run 三种模式（忙等、sleep、任意 pid）输出都符合预期，clippy 零警告；能口头讲清 CPU% 公式里每个量的来源。"
+        },
+        {
+          "kind": "heading",
+          "text": "6. 本周收官提示"
+        },
+        {
+          "kind": "paragraph",
+          "text": "明天（第 56 天）是第八周复盘加自测，覆盖 cgroup、mmap、子进程、namespace、seccomp 与本课的采样法；下周进入第 9 周读真源码（rust-vmm 起步）。今晚若有余力，把极简 top 的代码留好——毕业项目选沙箱运行器的话，这就是它的观测面。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "为什么 top 第一帧的 %CPU 不可信？ps 的 %CPU 和 top 的又有什么区别？",
+          "a": "stat 里只有累计 tick，%CPU 必须两次采样差分；第一帧没有上一笔，只能用出生至今的累计除以存活时长，是全程平均。ps 的 %CPU 永远是这个全程平均，top 从第二帧起是刷新间隔内的瞬时值；长跑进程先忙后闲时 ps 仍显高、top 已掉到 0。"
+        },
+        {
+          "q": "解析 /proc/<pid>/stat 为什么不能直接 split_whitespace 数下标？正确切法是什么？",
+          "a": "第 2 字段 comm 用括号包住且名字可含空格和右括号，直接切分会让后续字段全部错位。正确做法：找最后一个右括号，从其后切分；此时 state 下标 0、utime 下标 11、stime 下标 12（总字段号减 3）。"
+        },
+        {
+          "q": "某进程 4 线程烧满，top 显示 %CPU 约 400，这正常吗？它和 cgroup cpu.max 怎么对照？",
+          "a": "正常。top 默认口径是「一个核的百分之几」，多线程可超 100。cpu.max 的配额（如 200000 100000 = 2 核）也是核数口径：该进程若被限 2 核，top 读数会被压在约 200 附近，同时 cpu.stat 的 throttled 时间增长。"
+        },
+        {
+          "q": "VmRSS 和 cgroup memory.current 为什么对不上？各该用在哪？",
+          "a": "VmRSS 是单进程驻留集，共享页在每个进程各算一份；memory.current 是 cgroup 整组账，共享页只算一次且含页缓存等。看单进程内存趋势/泄漏用 VmRSS，判断沙箱是否触 memory.max 用 memory.current。"
+        },
+        {
+          "q": "监控任意 pid 时两次采样之间进程退出、或 pid 被复用，怎么处理？",
+          "a": "第二次读 ENOENT 是正常事件：标记已退出、停止采样，不要 panic。防 pid 复用要连 starttime（字段 22）一起记录，每次采样核对，变了说明是新进程，重置基线。"
+        }
+      ],
+      "checklist": [
+        "示例 cargo run 输出 CPU 约 95–100%、state=R，clippy 零警告",
+        "能写出 CPU% 差分公式并说清 CLK_TCK、墙钟、tick 分辨率各自的作用",
+        "能解释 comm 括号陷阱与从最后一个右括号切字段的切法",
+        "能区分 VmRSS 与 memory.current、ps 与 top 的 %CPU 口径",
+        "完成跟练至少两项（循环刷新、sleep 模式或任意 pid 版）"
+      ]
     }
   ]
 }
