@@ -10704,6 +10704,150 @@
         "能区分 VmRSS 与 memory.current、ps 与 top 的 %CPU 口径",
         "完成跟练至少两项（循环刷新、sleep 模式或任意 pid 版）"
       ]
+    },
+    {
+      "dayNumber": 56,
+      "weekNumber": 8,
+      "title": "第八周复盘：沙箱零件自测与项目 4 验收",
+      "lessonDate": "2026-12-20",
+      "goal": "把第 50–55 天的五块沙箱零件（cgroup、mmap、子进程、namespace、seccomp）串成一张图，用断言自检不变量，并按验收清单给项目 4 收官。",
+      "summary": "本周五块零件各管一件事：cgroup 管用量、mmap 管内存、子进程管生命周期、namespace 管视图、seccomp 管系统调用；top 是把它们同屏观测的那双眼睛。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "零件地图",
+              "minutes": "12 分钟",
+              "detail": "读第 1 节：五块零件各管什么、彼此怎么咬合，对照 C 手工拼装的差别"
+            },
+            {
+              "label": "项目 4 验收",
+              "minutes": "13 分钟",
+              "detail": "读第 2 节：unsafe 审计清单与四个必查错误路径，逐项核对自己的极简 top"
+            },
+            {
+              "label": "下周预告",
+              "minutes": "5 分钟",
+              "detail": "读第 3 节：读源码的三问法，以及本周零件在 rust-vmm 里的对应物"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "30 分钟",
+              "detail": "照示例 cargo run 跑通断言自检，再做跟练给自检加两条断言"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 零件地图：五块零件，各管一件事"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 7–8 周表面上是 unsafe 与系统编程，实际拼的是一只沙箱笼子。把五块零件按「管什么」排开：cgroup v2（第 50 天）管用量——memory.max、cpu.max 是账本上限，memory.current 是已花多少，max 哨兵表示不限额；mmap（第 51 天）管内存——guest 内存、文件映射、共享内存都靠它，MAP_SHARED 与 MAP_PRIVATE 一字之差决定写回与否，映射文件被截断时摸到尾巴吃 SIGBUS；子进程生命周期（第 52 天）管生死——Command 拉起、wait 回收、超时先 kill 再 wait，不收尸就留僵尸；namespace（第 53 天）管视图——unshare/setns 让进程看到不同的挂载、网络、PID 世界，/proc/<pid>/ns/* 的 inode 是身份证明；seccomp（第 54 天）管系统调用——BPF 程序逐个裁决，装上就摘不掉，子进程全额继承，no_new_privs 是非特权安装的前提。极简 top（第 55 天）不是第六块零件，它是观测面：两次采样差出 CPU%、VmRSS 看驻留、Seccomp 与 ns inode 与 cgroup 路径同屏，一眼验证笼子装对没有。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "咬合顺序有讲究：先 unshare 进新 namespace、再装 seccomp、最后 exec 目标程序——seccomp 一旦装上连 unshare 本身都可能被拦；cgroup 则是把 pid 写进 cgroup.procs 的时机决定它从哪一刻开始记账。毕业项目选极简沙箱运行器的话，这条顺序就是主干。",
+            "C 背景对照：C 里这五块全是裸系统调用加手工错误处理，fd 忘了关、子进程忘了 wait、映射忘了 munmap 都没人提醒。Rust 的增量不在调用本身，而在所有权把清理绑到作用域：Child、OwnedFd、Mmap 对象的 Drop 就是自动化的收尾纪律——前提是你把 unsafe 缩在小封装里（第 43 天），让 Drop 的不变量成立。",
+            "常见误解一：namespace 是隔离、cgroup 是限额，两者不能互替——只做 namespace 的沙箱能被 fork 炸弹和内存吃满拖垮宿主，只做 cgroup 的沙箱看得见宿主的全部文件系统。真正的笼子两样都要，再加 seccomp 收窄攻击面。",
+            "常见误解二：seccomp 拦的是系统调用，不是「危险行为」——同一个 openat 既能开工作目录也能开 /etc/shadow，过滤器看不见路径字符串（指针指向的内存可被竞态篡改）。所以路径管控靠 mount namespace 把不该看的根本不挂进来，seccomp 只负责把不需要的调用整类关掉。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 项目 4 验收：unsafe 审计与四个错误路径"
+        },
+        {
+          "kind": "paragraph",
+          "text": "清单给第 7–8 周的验收是两句：unsafe 代码都封装在小块内并有安全接口；能说明每处 unsafe 的不变量。今天就按这个标准审自己的极简 top（以及本周写过的任何示例）。审计方法很机械：在项目目录 grep -rn unsafe，逐处问三件事——这块 unsafe 凭什么成立（不变量写成 SAFETY 注释了吗）、安全接口有没有把危险参数挡在外面（比如 sysconf 的返回值查了 >0 才当除数）、出错时是返回 Result 还是 panic。grep 结果若散落在业务逻辑里而不是集中在少数封装函数中，就是重构信号。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "错误路径一，目标进程中途退出：第二次采样读 /proc/<pid>/stat 得到 ENOENT，必须当正常事件（标记已退出、停采），不能 expect。监控任意 pid 时这是常态而非异常。",
+            "错误路径二，PID 复用：长间隔采样时 pid 可能已被新进程占用，连 starttime（stat 字段 22）一起记录、变了就当新进程，否则 CPU% 会算出荒谬值。",
+            "错误路径三，cgroup 哨兵：memory.max、cpu.max 读到 max 时解析成 None 表示不限额，绝不能 parse 失败就 unwrap，也不能把 max 当 0——0 限额和不限额是完全相反的语义。",
+            "错误路径四，comm 括号：stat 解析从最后一个右括号切字段，进程名含空格或右括号时下标才不漂移。示例里专门用假 stat 把这条写成了断言。",
+            "clippy 收尾：cargo clippy -- -D warnings 零警告再算验收通过；本周代码里若有 #[allow]，逐个确认理由还成立。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 下周预告：从拼零件到读真源码"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 9–10 周进入读源码阶段：rust-vmm 的 vm-memory / virtio-queue、Firecracker 的 jailer 或 snapshot、Cloud Hypervisor 的 vm-virtio 一个设备。方法固定三问：入口在哪（谁构造它、谁调用它）、核心数据结构是什么（所有权归谁、unsafe 缩在哪）、错误怎么传（哪一层把 errno 翻译成类型化错误）。本周零件会一一对上号：vm-memory 的 guest 内存就是 mmap 加地址翻译的安全封装，jailer 就是 namespace、cgroup、seccomp 的工业级拼装顺序——读的时候带着今天这张零件地图，源码会从天书变成对照表。"
+        },
+        {
+          "kind": "callout",
+          "text": "复盘纪律：自测题先合上答案口头答，答不出的回到对应天数重读那一节，而不是整周重刷。五块零件里哪块最虚，明天读源码前先补哪块——vm-memory 对应 mmap，jailer 对应 namespace 与 seccomp。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：把本周不变量写成断言自检（零外部 crate）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "示例把本周最容易记错的四条不变量写成 assert：cgroup 的 max 哨兵与 cpu.max 换算成核数、stat 解析扛住 comm 里的右括号、repr(C) 的填充让 u8+u64+u8 占 24 字节、以及读自己身上的 Seccomp 与 cgroup 路径。断言全绿只说明解析层没记错；最后一行输出取决于运行环境——在已装 seccomp 过滤器的容器或沙箱里跑会显示 Seccomp: 2，裸机终端通常是 0，这正是第 54 天的继承语义。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "code": "// 第 56 天复盘自检：把本周五块零件的「不变量」写成断言，跑绿才算过关。\nuse std::fs;\n\n/// cgroup v2 限额文件：内容是数字或哨兵 \"max\"（第 50 天）。\nfn parse_limit(s: &str) -> Option<u64> {\n    match s.trim() {\n        \"max\" => None,\n        n => n.parse().ok(),\n    }\n}\n\n/// cpu.max 形如 \"50000 100000\"（配额 周期，微秒），或 \"max 100000\"。\nfn parse_cpu_max(s: &str) -> Option<f64> {\n    let mut it = s.split_whitespace();\n    let quota = parse_limit(it.next()?)? as f64;\n    let period: f64 = it.next()?.parse().ok()?;\n    Some(quota / period) // 换算成「几个核」\n}\n\n/// /proc/<pid>/stat：comm 在括号里且可含空格/右括号，必须从最后一个 ')' 切（第 55 天）。\nfn parse_ticks(stat: &str) -> Option<(u64, u64)> {\n    let rest = stat.rsplit(')').next()?;\n    let f: Vec<&str> = rest.split_whitespace().collect();\n    // rest 下标 0 = state（总字段 3），utime/stime 总字段 14/15 → 下标 11/12\n    Some((f.get(11)?.parse().ok()?, f.get(12)?.parse().ok()?))\n}\n\n#[repr(C)]\nstruct Layout {\n    a: u8,\n    b: u64,\n    c: u8,\n}\n\nfn main() {\n    // 1) cgroup 哨兵与配额换算\n    assert_eq!(parse_limit(\"max\\n\"), None);\n    assert_eq!(parse_limit(\"268435456\\n\"), Some(268_435_456));\n    assert_eq!(parse_cpu_max(\"max 100000\"), None);\n    assert_eq!(parse_cpu_max(\"50000 100000\"), Some(0.5));\n    println!(\"cgroup 解析：max 哨兵与 cpu.max=0.5 核  OK\");\n\n    // 2) stat 解析：comm 里塞右括号和空格，朴素 split 必然错位\n    let fake = \"4242 (weird ) name) R 1 4242 4242 0 -1 4194304 100 0 0 0 30 12 0 0 20 0 1 0 999\";\n    assert_eq!(parse_ticks(fake), Some((30, 12)));\n    println!(\"stat 解析：comm 含右括号时 utime=30 stime=12  OK\");\n\n    // 3) repr(C) 布局（第 45 天）：对齐决定填充，大小不是字段之和\n    assert_eq!(std::mem::size_of::<Layout>(), 24);\n    assert_eq!(std::mem::align_of::<Layout>(), 8);\n    println!(\"repr(C) 布局：u8+u64+u8 = 24 字节（填充 14 字节）  OK\");\n\n    // 4) 观测面：自己身上的 seccomp 状态与 cgroup 归属（第 50/54 天）\n    let status = fs::read_to_string(\"/proc/self/status\").expect(\"读 status\");\n    let seccomp = status.lines().find(|l| l.starts_with(\"Seccomp:\")).unwrap_or(\"Seccomp:\\t?\");\n    let cgroup = fs::read_to_string(\"/proc/self/cgroup\").expect(\"读 cgroup\");\n    println!(\"本进程 {}，cgroup 路径 {}\", seccomp.trim(), cgroup.trim());\n    println!(\"全部自检通过：本周零件的不变量都还记得\");\n}",
+          "caption": "src/main.rs：四组断言自检（cgroup 解析 / stat 解析 / repr(C) 布局 / 自身观测面）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo new day56 后把代码放入 src/main.rs，cargo run。预期输出前三行与末行固定，第四行随环境变化（本机实测为 Seccomp: 2、cgroup 路径 0::/）："
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "code": "cgroup 解析：max 哨兵与 cpu.max=0.5 核  OK\nstat 解析：comm 含右括号时 utime=30 stime=12  OK\nrepr(C) 布局：u8+u64+u8 = 24 字节（填充 14 字节）  OK\n本进程 Seccomp:\t2，cgroup 路径 0::/\n全部自检通过：本周零件的不变量都还记得",
+          "caption": "预期输出（第四行随运行环境变化）"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "跑通示例后，给自检加两条断言：parse_cpu_max(\"200000 100000\") 应为 Some(2.0)；parse_limit(\"0\") 应为 Some(0) 并想清楚它和 max 的语义差别",
+            "在自己的项目 4 目录执行 grep -rn unsafe，逐处补 SAFETY 注释写明不变量；没有 unsafe 的话，确认 sysconf 等 FFI 调用确实一处都没有",
+            "故意把示例 fake stat 里的 comm 改成不带括号的普通名字，确认断言仍绿；再把解析改回朴素 split_whitespace 数下标，观察断言如何变红，然后改回来"
+          ],
+          "verification": "cargo run 输出末行「全部自检通过」且新增断言在列；grep unsafe 的每一处都有 SAFETY 注释；朴素解析版本确实让断言失败（证明这条不变量不是摆设）。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "只做 namespace 不做 cgroup 的沙箱，漏的是哪类风险？只做 cgroup 不做 namespace 呢？",
+          "a": "前者漏资源风险：进程看不见宿主文件系统，但能吃满内存、fork 炸弹拖垮宿主，因为没人记账限额。后者漏可见性风险：用量被管住，但进程能读宿主全部文件、看全部进程。隔离（视图）与限额（用量）是正交的两件事，笼子两样都要。"
+        },
+        {
+          "q": "为什么 seccomp 不能用来禁止打开 /etc/shadow？路径管控应该靠什么？",
+          "a": "seccomp 过滤器只能看到系统调用号和寄存器里的标量参数，openat 的路径是用户态指针，指向的内存可被另一线程竞态篡改，检查时读到的字符串不可信。所以 seccomp 只能整类关掉不需要的调用；路径管控靠 mount namespace——把不该看的目录根本不挂进进程的视图。"
+        },
+        {
+          "q": "memory.max 读到 max 和读到 0，语义分别是什么？解析层该怎么表示？",
+          "a": "max 是不限额哨兵，0 是限额为零（几乎立刻 OOM），语义完全相反。解析成 Option<u64>：max → None，数字 → Some(n)，0 → Some(0)。把 max 当 0 或 parse 失败就 unwrap 都会把不限额误判成最严限额。"
+        },
+        {
+          "q": "装配沙箱时 unshare、装 seccomp、exec 的顺序为什么不能乱？",
+          "a": "seccomp 装上就摘不掉且子进程全额继承，若先装 seccomp 再 unshare，unshare 本身可能被过滤器拦下；exec 必须最后，因为前面所有布置（namespace 视图、过滤器、cgroup 记账）都要在目标程序运行前就位，exec 后再补就来不及了。"
+        },
+        {
+          "q": "极简 top 监控任意 pid 时，第二次采样读 stat 得到 ENOENT 和读到 starttime 变了，分别说明什么？该怎么处理？",
+          "a": "ENOENT 说明目标已退出，是正常事件：标记已退出、停止采样，不能 panic。starttime 变了说明 pid 已被新进程复用：两次采样不是同一个进程，差分无效，应把新进程当作新目标重新采第一笔账。"
+        }
+      ],
+      "checklist": [
+        "能不看笔记说清五块零件各管什么（用量/内存/生死/视图/系统调用）及装配顺序",
+        "项目 4 的每处 unsafe 都有 SAFETY 注释，grep 结果集中在封装函数而非散落业务逻辑",
+        "四个错误路径（进程退出、PID 复用、max 哨兵、comm 括号）在代码里都有正确处理",
+        "示例断言自检跑绿，跟练新增的两条断言也在列，cargo clippy -- -D warnings 零警告",
+        "自测 5 题先口头答再看答案，答不出的已回对应天数重读"
+      ]
     }
   ]
 }
