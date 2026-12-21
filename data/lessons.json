@@ -10848,6 +10848,156 @@
         "示例断言自检跑绿，跟练新增的两条断言也在列，cargo clippy -- -D warnings 零警告",
         "自测 5 题先口头答再看答案，答不出的已回对应天数重读"
       ]
+    },
+    {
+      "dayNumber": 57,
+      "weekNumber": 9,
+      "title": "读源码入门：rust-vmm vm-memory——GuestAddress 与地址翻译",
+      "lessonDate": "2026-12-21",
+      "goal": "进入第 9 周读真源码：用三问法拆 vm-memory，讲清 GPA、region 与 mmap 后端的分工，并仿写最小地址翻译。",
+      "summary": "GuestAddress 是 GPA 的 newtype 而非宿主指针；GuestMemory 把 GPA 路由到 region，跨界与空洞在校验期整笔裁决，mmap 只是后端。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "读源码方法",
+              "minutes": "10 分钟",
+              "detail": "读第 1 节：三问法与 vm-memory 的四层分工，先画地图再进代码"
+            },
+            {
+              "label": "核心概念",
+              "minutes": "20 分钟",
+              "detail": "读第 2 节：GuestAddress、region 集合、跨界/空洞/溢出三种裁决"
+            },
+            {
+              "label": "对照 C",
+              "minutes": "5 分钟",
+              "detail": "读第 3 节：裸指针算术 vs newtype 加整笔校验，常见误解"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "25 分钟",
+              "detail": "cargo run 跑通仿写示例，再做跟练加一条零长度与末尾恰好贴边断言"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 读源码三问法：先画地图，再钻函数"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 9–10 周的方法固定为三问：入口在哪（谁构造它、谁调用它）、核心数据结构是什么（所有权归谁、unsafe 缩在哪）、错误怎么传（哪一层把底层失败翻译成类型化错误）。今天的模块是 rust-vmm 的 vm-memory——Firecracker、Cloud Hypervisor 等 VMM 共用的 guest 物理内存抽象。它在设计上刻意只定义消费侧接口：设备代码只依赖 trait 访问 guest 内存，不关心内存到底是匿名 mmap、文件映射还是别的后端。按其设计文档的划分，crate 分四层：地址空间抽象（Address / AddressValue / Bytes 等 trait）、VM 物理地址空间的特化（GuestAddress、GuestMemoryRegion、GuestMemory 一族 trait）、基于 mmap 的后端实现（MmapRegion、GuestRegionMmap、GuestMemoryMmap）、以及工具与辅助。读的时候先把每个类型归到层里，再追调用链，就不会在泛型参数里迷路。注意不同版本里 trait 命名有演进（例如集合侧 trait 在较新版本叫 GuestMemoryBackend），读你手头那份源码时以它自己的命名为准，职责划分不变。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "入口：VMM 启动时按内存布局构造 GuestMemoryMmap（若干 (起始 GPA, 大小) 区间），再把它的句柄分发给各 virtio 设备；设备运行时只拿 GuestAddress 来读写。",
+            "核心结构：GuestAddress 是包住 u64 的 newtype；一块连续 guest 内存是一个 region，全部 region 组成集合；mmap 后端里每个 region 对应一段宿主映射。",
+            "错误通道：地址落在空洞、越界、溢出都以类型化错误返回给调用方，而不是 panic——因为 GPA 来自 guest，guest 写错地址是常态输入，不是宿主 bug。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 核心概念：GPA 不是指针，翻译是一次路由"
+        },
+        {
+          "kind": "paragraph",
+          "text": "guest 物理地址（GPA）是 guest 眼中的地址，和宿主进程的虚拟地址毫无关系：GPA 0x1000 对应的宿主指针可能是任意值。vm-memory 的全部工作就是维护一张路由表——一组互不重叠、按起始地址排序的 region，每块 region 知道自己的 guest 起始地址和宿主侧的映射。一次读写先按 GPA 找到所属 region，算出 region 内偏移，再落到宿主内存上。guest 内存天然不连续（低端内存、空洞、MMIO 区、高端内存），所以集合加路由是必需品，不是过度设计。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "为什么 GuestAddress 用 u64 且做成 newtype：哪怕 32 位 VMM 也要能表达 64 位 guest 的地址；newtype 让编译器挡住把 GPA、偏移、长度三种 u64 互相误传——C 里它们全是整数，传错了要靠运行时崩溃发现。",
+            "跨 region 边界：一次读写可能横跨两块相邻 region，集合层负责拆段逐块搬运；但只要中间隔着空洞，就必须整笔失败。设计文档特别点名了这个跨界用例，因为朴素的先找 region 再整段拷贝会在这里出错。",
+            "整笔校验的价值：先确认整段范围每一字节都有映射，再动手写，失败时不留半截写入。设备模拟里半截写入会让 guest 看到撕裂的数据，排查极难；示例把这条做成了断言。",
+            "溢出检查：addr + len 在 u64 上回绕会把高地址请求变成低地址写入，是经典安全洞。checked_add 把它变成显式错误，校验期就拦下。",
+            "volatile 语义预告：guest 内存随时被 vCPU 线程改写，宿主侧不能把读到的字节当普通内存缓存优化掉，所以 vm-memory 提供 Bytes / VolatileSlice 一族接口——明天细讲，今天先记住普通 &mut [u8] 切片在这里不成立。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 对照 C：从裸指针算术到类型加校验"
+        },
+        {
+          "kind": "paragraph",
+          "text": "C 版 VMM 里常见写法是 host_ptr = base + (gpa - guest_base)，一行算术搞定，前提是调用方保证 gpa 合法、长度不越界、内存连续——三个前提全靠纪律。Rust 版把前提逐个变成机制：newtype 管类型混淆，region 集合管不连续，validate 管越界与空洞，checked_add 管溢出，unsafe 只缩在真正解引用宿主映射的那一小块里（第 43 天的安全抽象原则在工业代码里的样子）。代价是每次访问多一层查找与校验，换来的是 guest 提供的任意地址都只能得到错误、得不到宿主内存破坏——这正是沙箱边界的定义。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "常见误解一：GuestMemoryMmap 里的 mmap 不是重点。换成文件后端或共享内存后端，trait 接口不变；重点是路由与校验语义。读源码时先看 trait，再看后端。",
+            "常见误解二：找到 region 就能把宿主指针交出去长期持有。guest 内存会别名、会被并发改写，裸指针外泄会破坏别名规则，新版本甚至把取宿主地址的接口标为 deprecated 并警告此事；正道是经 Bytes 接口读写或用 volatile 视图。",
+            "借用检查器报错读法：若你仿写时想同时持有 region 的不可变引用做校验、又拿可变引用写入，会撞上借用冲突。解法就是示例的顺序——先 validate（不可变借用结束），再逐段写入（可变借用），把两个阶段在时间上分开，而不是加 RefCell 绕过去。"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "读源码作业姿势：打开 vm-memory 的 guest_memory.rs 与 mmap/mod.rs，只追一条链——一次 write_slice 从集合层到 region 再到映射，沿途记下每层校验了什么、错误在哪层产生。追完这条链，今天的目标就达成了，其余 API 按需再看。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：仿写最小地址翻译（零外部 crate）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "示例用 Vec 代替 mmap 后端，保留 vm-memory 的骨架语义：GuestAddress newtype、排序不重叠的 region 集合、整笔校验后分段读写。布局是两块相邻 region 加一个空洞加一块远端 region，三个断言分别验证跨界成功、空洞整笔拒绝且无半截写入、溢出被拦。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "code": "// 第 57 天：仿写 vm-memory 的最小地址翻译——GPA 不是裸 u64，更不是宿主指针。\n\n#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]\nstruct GuestAddress(u64); // newtype：类型系统挡住把 GPA 当偏移/长度误用\n\nimpl GuestAddress {\n    fn checked_add(self, n: u64) -> Option<Self> {\n        self.0.checked_add(n).map(Self)\n    }\n}\n\n#[derive(Debug, PartialEq, Eq)]\nenum MemError {\n    Overflow,\n    Unmapped(GuestAddress), // 落在空洞里，或越过最后一块 region\n}\n\nstruct Region {\n    base: GuestAddress,\n    data: Vec<u8>, // 真实实现里这里是 mmap（第 51 天），仿写用 Vec 代替\n}\n\nimpl Region {\n    fn end(&self) -> GuestAddress {\n        // 构造时已保证 base + len 不溢出\n        GuestAddress(self.base.0 + self.data.len() as u64)\n    }\n    fn contains(&self, addr: GuestAddress) -> bool {\n        addr >= self.base && addr < self.end()\n    }\n}\n\nstruct GuestMemory {\n    regions: Vec<Region>, // 不变量：按 base 升序、互不重叠\n}\n\nimpl GuestMemory {\n    fn new(mut regions: Vec<Region>) -> Self {\n        regions.sort_by_key(|r| r.base);\n        for w in regions.windows(2) {\n            assert!(w[0].end() <= w[1].base, \"region 重叠\");\n        }\n        Self { regions }\n    }\n\n    /// 先完整校验 [addr, addr+len) 每一字节都有映射，再动手写：\n    /// 跨相邻 region 可以，跨空洞必须整笔失败且不留半截写入。\n    fn validate(&self, addr: GuestAddress, len: usize) -> Result<(), MemError> {\n        let end = addr.checked_add(len as u64).ok_or(MemError::Overflow)?;\n        let mut cur = addr;\n        while cur < end {\n            let region = self\n                .regions\n                .iter()\n                .find(|r| r.contains(cur))\n                .ok_or(MemError::Unmapped(cur))?;\n            cur = region.end().min(end);\n        }\n        Ok(())\n    }\n\n    fn write(&mut self, addr: GuestAddress, bytes: &[u8]) -> Result<(), MemError> {\n        self.validate(addr, bytes.len())?;\n        let mut done = 0;\n        while done < bytes.len() {\n            let cur = addr.checked_add(done as u64).unwrap();\n            let region = self.regions.iter_mut().find(|r| r.contains(cur)).unwrap();\n            let off = (cur.0 - region.base.0) as usize;\n            let n = (region.data.len() - off).min(bytes.len() - done);\n            region.data[off..off + n].copy_from_slice(&bytes[done..done + n]);\n            done += n;\n        }\n        Ok(())\n    }\n\n    fn read(&self, addr: GuestAddress, buf: &mut [u8]) -> Result<(), MemError> {\n        self.validate(addr, buf.len())?;\n        let mut done = 0;\n        while done < buf.len() {\n            let cur = addr.checked_add(done as u64).unwrap();\n            let region = self.regions.iter().find(|r| r.contains(cur)).unwrap();\n            let off = (cur.0 - region.base.0) as usize;\n            let n = (region.data.len() - off).min(buf.len() - done);\n            buf[done..done + n].copy_from_slice(&region.data[off..off + n]);\n            done += n;\n        }\n        Ok(())\n    }\n}\n\nfn main() {\n    // 布局：[0x0,0x10) 与 [0x10,0x20) 相邻，[0x20,0x100) 是空洞，[0x100,0x110) 另一块\n    let mut mem = GuestMemory::new(vec![\n        Region { base: GuestAddress(0x100), data: vec![0; 16] },\n        Region { base: GuestAddress(0x0), data: vec![0; 16] },\n        Region { base: GuestAddress(0x10), data: vec![0; 16] },\n    ]);\n\n    // 1) 跨相邻 region 写 8 字节：0x0c 起，前 4 字节进第一块，后 4 字节进第二块\n    mem.write(GuestAddress(0x0c), b\"ABCDEFGH\").unwrap();\n    let mut buf = [0u8; 8];\n    mem.read(GuestAddress(0x0c), &mut buf).unwrap();\n    assert_eq!(&buf, b\"ABCDEFGH\");\n    println!(\"跨 region 读写：0x0c..0x14 = {:?}  OK\", std::str::from_utf8(&buf).unwrap());\n\n    // 2) 写进空洞：整笔拒绝，且已映射部分不被半截污染\n    let err = mem.write(GuestAddress(0x1c), b\"XXXXXXXX\").unwrap_err();\n    assert_eq!(err, MemError::Unmapped(GuestAddress(0x20)));\n    let mut tail = [0u8; 4];\n    mem.read(GuestAddress(0x1c), &mut tail).unwrap();\n    assert_eq!(tail, [0, 0, 0, 0]);\n    println!(\"空洞写入被拒：{:?}，0x1c 处仍为全零（无半截写入）  OK\", err);\n\n    // 3) 地址溢出在校验期就被拦下，而不是回绕到低地址\n    assert_eq!(\n        mem.write(GuestAddress(u64::MAX - 1), b\"abcd\"),\n        Err(MemError::Overflow)\n    );\n    println!(\"溢出检查：u64::MAX-1 + 4 字节 -> Overflow  OK\");\n    println!(\"全部通过：GPA 先翻译、整笔校验、再落字节\");\n}\n",
+          "caption": "src/main.rs：GuestAddress + region 路由 + 整笔校验（Vec 代替 mmap 后端）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo new day57 后把代码放入 src/main.rs，cargo run。预期输出："
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "code": "跨 region 读写：0x0c..0x14 = \"ABCDEFGH\"  OK\n空洞写入被拒：Unmapped(GuestAddress(32))，0x1c 处仍为全零（无半截写入）  OK\n溢出检查：u64::MAX-1 + 4 字节 -> Overflow  OK\n全部通过：GPA 先翻译、整笔校验、再落字节",
+          "caption": "预期输出（已在本机 cargo run + clippy -D warnings 验证通过）"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "跑通示例后加两条断言：零长度写入到空洞地址 0x50 应成功还是失败？先想清语义再写断言，并说明你的选择与真实 vm-memory 可能的口径差异",
+            "加一条恰好贴边断言：向 0x18 写 8 字节正好填满到 0x20 应成功；向 0x19 写 8 字节应被拒且 0x19 处保持原值",
+            "打开 vm-memory 源码（docs.rs 或 GitHub 的 guest_memory.rs），找到集合层处理跨 region 的那段逻辑，对照示例的 validate 加分段循环，记下真实实现多处理了哪种情况（提示：脏页 bitmap）"
+          ],
+          "verification": "cargo run 三行新旧断言全绿、clippy -D warnings 零警告；能口头说清真实实现比仿写多出的至少一个职责"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "GuestAddress 为什么做成包住 u64 的 newtype，而不是直接用 u64 或 *mut u8？",
+          "a": "GPA 是 guest 眼中的物理地址，与宿主指针无关，用指针类型是概念错误；裸 u64 会与偏移、长度混传。newtype 让类型系统挡住误传，且 u64 宽度保证 32 位 VMM 也能表达 64 位 guest 地址。"
+        },
+        {
+          "q": "一次写请求横跨两块相邻 region 与横跨空洞，处理有何不同？为什么要先整笔校验？",
+          "a": "相邻跨界由集合层拆段逐块写入；跨空洞整笔返回类型化错误。先校验整段再写，保证失败时不留半截写入，避免 guest 看到撕裂数据。"
+        },
+        {
+          "q": "addr + len 为什么必须用 checked_add？",
+          "a": "GPA 来自 guest，是不可信输入；u64 回绕会把高地址请求变成低地址写入，越过沙箱边界。checked_add 把溢出变成显式错误在校验期拦下。"
+        },
+        {
+          "q": "为什么设备代码应依赖 GuestMemory 一族 trait，而不是直接拿 GuestMemoryMmap 的宿主指针？",
+          "a": "trait 隔离后端实现（匿名 mmap、文件映射等可换）；裸宿主指针长期持有会破坏别名规则，guest 内存会被 vCPU 并发改写，应经 Bytes / volatile 接口访问。"
+        },
+        {
+          "q": "guest 给出一个落在空洞的 GPA，vm-memory 返回错误而不是 panic，理由是什么？",
+          "a": "GPA 是 guest 提供的常态输入，写错地址是 guest 的行为而非宿主 bug；panic 会让 guest 一句话打死 VMM，类型化错误则让设备层决定如何回应（如注入故障或丢弃）。"
+        }
+      ],
+      "checklist": [
+        "能用三问法说清 vm-memory 的入口、核心结构与错误通道",
+        "能解释 GPA、region 内偏移、宿主指针三者的区别",
+        "示例 cargo run 全绿，能讲清 validate 先行如何防半截写入",
+        "在真实源码里追完一条 write 调用链并记下每层的校验职责"
+      ]
     }
   ]
 }
