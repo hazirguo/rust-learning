@@ -10998,6 +10998,155 @@
         "示例 cargo run 全绿，能讲清 validate 先行如何防半截写入",
         "在真实源码里追完一条 write 调用链并记下每层的校验职责"
       ]
+    },
+    {
+      "dayNumber": 58,
+      "weekNumber": 9,
+      "title": "读源码：rust-vmm virtio-queue——描述符链与 avail/used 双环",
+      "lessonDate": "2026-12-22",
+      "goal": "拆开 virtio split queue 的三件套，讲清描述符链、avail/used 双环与链校验，并仿写最小队列。",
+      "summary": "virtio 队列是共享内存里的无锁协议：描述符链描述散布的缓冲，avail 环 driver 交活、used 环 device 回执，链长上限与下标校验挡住 guest 的成环与乱填。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "三件套地图",
+              "minutes": "10 分钟",
+              "detail": "读第 1 节：描述符表、avail 环、used 环各归谁写"
+            },
+            {
+              "label": "核心概念",
+              "minutes": "20 分钟",
+              "detail": "读第 2 节：链的走法、WRITE 方向、idx 回绕与内存序"
+            },
+            {
+              "label": "对照 C",
+              "minutes": "5 分钟",
+              "detail": "读第 3 节：手写环形队列 vs DescriptorChain 迭代器，常见误解"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "25 分钟",
+              "detail": "cargo run 跑通仿写示例，再做跟练加间接描述符与回绕断言"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 三件套：共享内存里的无锁交接协议"
+        },
+        {
+          "kind": "paragraph",
+          "text": "昨天 vm-memory 解决的是 guest 内存怎么访问，今天 virtio-queue 解决的是 guest 与设备怎么交活。virtio 的 split queue 由三块位于 guest 内存的结构组成：描述符表（每项 addr、len、flags、next，描述一段缓冲）、avail 环（driver 把待处理链的头下标放进来）、used 环（device 处理完把头下标和实际写入字节数放回去）。它本质是单生产者单消费者的无锁环形队列，只是生产者与消费者分属两个信任域：driver 在 guest 里，device 在宿主 VMM 里，中间隔着沙箱边界。rust-vmm 的 virtio-queue crate 把这套协议封装成 Queue 类型加 DescriptorChain 迭代器，Firecracker 与 Cloud Hypervisor 的 virtio 设备都建在它上面。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "入口：设备初始化时按协商好的队列大小构造 Queue，记住三块结构在 guest 内存中的 GPA；运行时 driver 敲门铃（写通知寄存器）后，设备来 avail 环取活。",
+            "所有权划分：描述符表与 avail 环由 driver 写、device 只读；used 环由 device 写、driver 只读。谁写谁负责推进自己的 idx，对方只读 idx 判断有没有新活——无锁的前提就是这种单写者纪律。",
+            "错误通道：链成环、下标越界、地址非法都以类型化错误返回设备层，设备通常记日志并停止处理该队列，而不是让 VMM 崩溃——guest 的输入永远是不可信输入（第 57 天同一原则）。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 核心概念：链、方向与回绕"
+        },
+        {
+          "kind": "paragraph",
+          "text": "一次请求不是一段连续缓冲，而是一条描述符链：avail 环里只放链头下标，顺着 next 字段逐个走，flags 的 NEXT 位表示还有下一个。为什么要链？因为请求天然是散布的：比如 virtio-blk 的请求头、数据段、状态字节是三段不同内存，链让 driver 不必拷贝拼凑（scatter-gather）。flags 的 WRITE 位表示该段对 device 可写，即 driver 的接收缓冲；没有 WRITE 的段 device 只能读。惯例是链中先排可读段、后排可写段，设备按方向分段处理。还有一种 INDIRECT 位：该描述符指向的内存里又是一张描述符表，等于把链折叠成一段——今天先认识，仿写不实现。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "链长上限等于队列大小：合法链最多用遍每个描述符一次，超过必然成环。设备走链时计数封顶，guest 构造的环形链只能换来一个错误，换不来宿主死循环——这是 virtio-queue 里最重要的一条防线，示例专门断言它。",
+            "avail_idx 与 used_idx 是 u16 单调递增计数、自然回绕，槽位等于 idx 对队列大小取模（队列大小是 2 的幂，所以取模就是与掩码）。判断有没有新活看的是两个 idx 的 wrapping 差值，不是绝对值比较。",
+            "内存序：driver 必须先写好描述符与 avail 环内容，再推进 avail_idx，且中间要有写屏障；device 读到新 idx 后也要有读屏障才能安全读内容。真实实现里这对应 vm-memory 的 volatile 读写加 fence——昨天预告的 volatile 语义在这里落地：共享内存不能被编译器缓存或重排。",
+            "used 环回的 len 是 device 实际写入可写段的字节数，不是链总长；driver 靠它知道回复有多长。示例里回的 4 就是 PONG 的长度。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 对照 C：手写环 vs 迭代器加校验"
+        },
+        {
+          "kind": "paragraph",
+          "text": "C 版 VMM（如 QEMU 的 virtio 实现）里走链是手写循环加一堆 if：查下标、查环、查地址，漏查任何一处都是 guest 可触发的宿主内存破坏，历史上这类 bug 出过不少。Rust 版把走链收进 DescriptorChain 迭代器：构造时做链级校验，迭代时逐个产出已校验的描述符，设备代码只写业务逻辑。校验逻辑只写一次、所有设备共用，这正是把第 43 天的安全抽象原则用在协议层。借用检查器在这里的典型报错：想一边持有链的迭代器（借用 Queue 与内存）、一边往 used 环写回执（可变借用 Queue），会撞借用冲突——解法和昨天一样分阶段：先把链走完收集成 Vec 或处理完释放借用，再写 used 环，示例的 device_pop 返回 Vec 就是这个分阶段的体现。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "常见误解一：avail 环里放的是请求数据。不，放的只是链头下标，数据在描述符指向的 guest 内存里；环只是索引通道，所以环很小、链可以很长。",
+            "常见误解二：WRITE 位是 driver 可写。方向恰好相反，它是 device 可写、driver 只读的接收段；读反方向会把回复写进请求头，guest 当场乱套。",
+            "常见误解三：队列大小随便选。它必须是 2 的幂，idx 取模才能用掩码、回绕差值判断才成立；协商时 device 给上限，driver 选实际值。"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "读源码作业姿势：打开 virtio-queue 的 queue.rs，只追一条链——一次 pop_descriptor_chain 从读 avail_idx、取链头、构造 DescriptorChain 到校验失败的错误返回，记下每步查了什么。链的校验顺序就是这份代码的安全论证顺序。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：仿写最小 virtio 队列（零外部 crate）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "示例用 Vec 代替 guest 内存中的三块结构，保留协议骨架：描述符链、avail/used 双环、u16 回绕 idx、链长封顶与下标/地址校验。四个断言分别验证正常请求往返、成环链被拒、坏下标与坏地址被拒、avail 消费完返回 None。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "code": "// 第 58 天：仿写 virtio-queue 的最小骨架——描述符链 + avail/used 双环。\n// guest 内存用 Vec 代替（真实实现经 vm-memory 的 GuestAddress 访问，第 57 天）。\n\nconst DESC_NEXT: u16 = 1; // flags bit0：链上还有下一个描述符\nconst DESC_WRITE: u16 = 2; // flags bit1：该段对设备可写（driver 视角的接收缓冲）\n\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct Desc {\n    addr: u64, // GPA，不是宿主指针\n    len: u32,\n    flags: u16,\n    next: u16, // 仅当 flags 含 NEXT 时有效\n}\n\n#[derive(Debug, PartialEq, Eq)]\nenum QueueError {\n    BadIndex(u16),    // 描述符下标越出队列大小（guest 乱填）\n    ChainTooLong,     // 链长超过队列大小 => 必然成环\n    BadAddress(u64),  // addr+len 超出 guest 内存\n}\n\nstruct Queue {\n    desc: Vec<Desc>,          // 描述符表，大小 = 队列深度（2 的幂）\n    avail_ring: Vec<u16>,     // driver -> device：待处理链的头下标\n    avail_idx: u16,           // driver 写的单调递增计数（回绕）\n    used_ring: Vec<(u16, u32)>, // device -> driver：(头下标, 实际写入字节数)\n    used_idx: u16,            // device 写的单调递增计数（回绕）\n    last_avail: u16,          // device 侧已消费到的 avail 位置\n}\n\nimpl Queue {\n    fn new(size: usize) -> Self {\n        assert!(size.is_power_of_two());\n        Self {\n            desc: vec![Desc { addr: 0, len: 0, flags: 0, next: 0 }; size],\n            avail_ring: vec![0; size],\n            avail_idx: 0,\n            used_ring: vec![(0, 0); size],\n            used_idx: 0,\n            last_avail: 0,\n        }\n    }\n    fn size(&self) -> usize { self.desc.len() }\n\n    /// driver 侧：把一条链的头下标放进 avail 环并推进 avail_idx。\n    fn driver_submit(&mut self, head: u16) {\n        let slot = (self.avail_idx as usize) % self.size();\n        self.avail_ring[slot] = head;\n        self.avail_idx = self.avail_idx.wrapping_add(1); // u16 回绕是协议的一部分\n    }\n\n    /// device 侧：取下一条链并完整走一遍校验（真实实现是 DescriptorChain 迭代器）。\n    fn device_pop(&mut self, mem_len: usize) -> Option<Result<Vec<Desc>, QueueError>> {\n        if self.last_avail == self.avail_idx {\n            return None; // 没有新请求\n        }\n        let slot = (self.last_avail as usize) % self.size();\n        let head = self.avail_ring[slot];\n        self.last_avail = self.last_avail.wrapping_add(1);\n        Some(self.walk_chain(head, mem_len))\n    }\n\n    fn walk_chain(&self, head: u16, mem_len: usize) -> Result<Vec<Desc>, QueueError> {\n        let mut chain = Vec::new();\n        let mut idx = head;\n        loop {\n            if (idx as usize) >= self.size() {\n                return Err(QueueError::BadIndex(idx));\n            }\n            // 链长上限 = 队列大小：超过必然成环，guest 不能让设备无限循环\n            if chain.len() >= self.size() {\n                return Err(QueueError::ChainTooLong);\n            }\n            let d = self.desc[idx as usize];\n            let end = d.addr.checked_add(d.len as u64).ok_or(QueueError::BadAddress(d.addr))?;\n            if end > mem_len as u64 {\n                return Err(QueueError::BadAddress(d.addr));\n            }\n            chain.push(d);\n            if d.flags & DESC_NEXT == 0 {\n                return Ok(chain);\n            }\n            idx = d.next;\n        }\n    }\n\n    /// device 侧：处理完把 (头下标, 写入字节数) 放进 used 环。\n    fn device_complete(&mut self, head: u16, written: u32) {\n        let slot = (self.used_idx as usize) % self.size();\n        self.used_ring[slot] = (head, written);\n        self.used_idx = self.used_idx.wrapping_add(1);\n    }\n}\n\nfn main() {\n    let mut mem = vec![0u8; 4096]; // guest 内存\n    mem[0x100..0x104].copy_from_slice(b\"PING\");\n    let mut q = Queue::new(8);\n\n    // 请求链：desc0 可读 \"PING\" -> desc1 可写 16 字节接收缓冲\n    q.desc[0] = Desc { addr: 0x100, len: 4, flags: DESC_NEXT, next: 1 };\n    q.desc[1] = Desc { addr: 0x200, len: 16, flags: DESC_WRITE, next: 0 };\n    q.driver_submit(0);\n\n    // 设备处理：读可读段，写可写段，回 used 环\n    let chain = q.device_pop(mem.len()).unwrap().unwrap();\n    let req = &chain[0];\n    let text = std::str::from_utf8(&mem[req.addr as usize..(req.addr + req.len as u64) as usize]).unwrap();\n    assert_eq!(text, \"PING\");\n    let resp = chain.iter().find(|d| d.flags & DESC_WRITE != 0).unwrap();\n    mem[resp.addr as usize..resp.addr as usize + 4].copy_from_slice(b\"PONG\");\n    q.device_complete(0, 4);\n    assert_eq!(&mem[0x200..0x204], b\"PONG\");\n    assert_eq!(q.used_ring[0], (0, 4));\n    println!(\"正常链：读 PING -> 写 PONG，used[0] = (head 0, 4 字节)  OK\");\n\n    // 恶意链：desc2 -> desc3 -> desc2 成环，必须被链长上限拦下而不是死循环\n    q.desc[2] = Desc { addr: 0x300, len: 8, flags: DESC_NEXT, next: 3 };\n    q.desc[3] = Desc { addr: 0x308, len: 8, flags: DESC_NEXT, next: 2 };\n    q.driver_submit(2);\n    assert_eq!(q.device_pop(mem.len()).unwrap(), Err(QueueError::ChainTooLong));\n    println!(\"成环链：走满队列大小 8 步后报 ChainTooLong，不死循环  OK\");\n\n    // 越界下标与坏地址：guest 乱填一律类型化错误\n    q.driver_submit(99);\n    assert_eq!(q.device_pop(mem.len()).unwrap(), Err(QueueError::BadIndex(99)));\n    q.desc[4] = Desc { addr: 0xFF00, len: 0x1000, flags: 0, next: 0 };\n    q.driver_submit(4);\n    assert_eq!(q.device_pop(mem.len()).unwrap(), Err(QueueError::BadAddress(0xFF00)));\n    println!(\"坏下标 BadIndex(99)、坏地址 BadAddress(0xff00) 均被拒  OK\");\n\n    // avail_idx 是 u16 单调计数：回绕后靠 wrapping 差值判断新请求，槽位取模\n    assert_eq!(q.avail_idx, 4);\n    assert!(q.device_pop(mem.len()).is_none());\n    println!(\"avail 已消费完：device_pop 返回 None（等 driver 敲门铃）  OK\");\n    println!(\"全部通过：链先校验、再读写、最后回 used 环\");\n}",
+          "caption": "src/main.rs：描述符链 + avail/used 双环 + 链校验（Vec 代替 guest 内存）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo new day58 后把代码放入 src/main.rs，cargo run。预期输出："
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "code": "正常链：读 PING -> 写 PONG，used[0] = (head 0, 4 字节)  OK\n成环链：走满队列大小 8 步后报 ChainTooLong，不死循环  OK\n坏下标 BadIndex(99)、坏地址 BadAddress(0xff00) 均被拒  OK\navail 已消费完：device_pop 返回 None（等 driver 敲门铃）  OK\n全部通过：链先校验、再读写、最后回 used 环",
+          "caption": "预期输出（已在本机 cargo run + clippy -D warnings 验证通过）"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "跑通示例后加回绕断言：把 q.avail_idx 与 q.last_avail 都设为 u16::MAX - 1，再 submit 两条正常链，验证 device_pop 两次都成功且槽位取模正确",
+            "加方向断言：构造一条可写段排在可读段之前的链，先想清设备应拒绝还是容忍，再写断言并说明理由（对照 virtio 规范的惯例与真实实现的宽容度）",
+            "打开 virtio-queue 源码（docs.rs 或 GitHub 的 queue.rs），找到 DescriptorChain 的构造与链长校验，对照示例的 walk_chain，记下真实实现多处理的一种情况（提示：indirect 描述符或 event idx 抑制通知）"
+          ],
+          "verification": "cargo run 新旧断言全绿、clippy -D warnings 零警告；能口头说清真实实现比仿写多出的至少一个职责"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "split queue 的三件套各由谁写、谁读？为什么这种划分能无锁？",
+          "a": "描述符表与 avail 环由 driver 写、device 读；used 环由 device 写、driver 读。每个 idx 只有一个写者，对方只读 idx 判断进度，单写者纪律加内存屏障即可安全交接，不需要锁。"
+        },
+        {
+          "q": "为什么链长上限设为队列大小？超过意味着什么？",
+          "a": "合法链最多把每个描述符用一次，长度不可能超过描述符总数即队列大小；超过必然是 next 指针成环。封顶让 guest 的环形链只能得到错误，不能让宿主设备无限循环。"
+        },
+        {
+          "q": "flags 的 WRITE 位表示什么？链中可读段与可写段的惯例顺序是什么？",
+          "a": "WRITE 表示该段对 device 可写，是 driver 的接收缓冲；无 WRITE 的段 device 只读。惯例是先排可读段、后排可写段，设备按方向分段处理。"
+        },
+        {
+          "q": "avail_idx 为什么用 u16 回绕计数而不是直接存槽位？怎么判断有没有新活？",
+          "a": "单调计数能区分环满与环空、能算出积压了多少条；槽位由 idx 对队列大小取模得到。判断新活看 avail_idx 与 device 已消费位置的 wrapping 差值是否为零。"
+        },
+        {
+          "q": "used 环里回的 len 是什么？为什么不能回链总长？",
+          "a": "是 device 实际写入可写段的字节数。driver 靠它知道回复的实际长度；回链总长会让 driver 把未写入的垃圾字节当有效回复解析。"
+        }
+      ],
+      "checklist": [
+        "能说清描述符表、avail 环、used 环各自的写者与读者",
+        "能解释链长封顶如何挡住 guest 的环形链攻击",
+        "示例 cargo run 全绿，能讲清 WRITE 位方向与 used len 的含义",
+        "在真实源码里追完一条 pop_descriptor_chain 调用链并记下校验顺序"
+      ]
     }
   ]
 }
