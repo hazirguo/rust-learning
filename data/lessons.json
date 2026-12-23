@@ -11147,6 +11147,156 @@
         "示例 cargo run 全绿，能讲清 WRITE 位方向与 used len 的含义",
         "在真实源码里追完一条 pop_descriptor_chain 调用链并记下校验顺序"
       ]
+    },
+    {
+      "dayNumber": 59,
+      "weekNumber": 9,
+      "title": "读源码：Firecracker jailer——从参数到 exec 的降权链",
+      "lessonDate": "2026-12-23",
+      "goal": "用三问法拆 jailer，讲清特权动作与降权的先后顺序为什么不可交换，并仿写带顺序纪律的降权计划校验器。",
+      "summary": "jailer 是独立二进制：以 root 建 chroot、放设备节点、设限额、进 namespace，最后 setgid/setuid 降权并 exec 成 firecracker；seccomp 是 firecracker 自己装的，不归 jailer。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "三问法拆 jailer",
+              "minutes": "10 分钟",
+              "detail": "读第 1 节：入口、核心结构、错误通道，以及它与 firecracker 本体的分工"
+            },
+            {
+              "label": "核心概念",
+              "minutes": "20 分钟",
+              "detail": "读第 2 节：降权链的每一步为什么排在这个位置，顺序错了会漏什么"
+            },
+            {
+              "label": "对照 C",
+              "minutes": "5 分钟",
+              "detail": "读第 3 节：手写 setuid 顺序 vs 类型化计划，常见误解"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "25 分钟",
+              "detail": "cargo run 跑通仿写示例，再做跟练加一条重复降权与 id 边界断言"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 三问法：jailer 不是 firecracker 的一部分，而是它的启动器"
+        },
+        {
+          "kind": "paragraph",
+          "text": "前两天读的是库（vm-memory、virtio-queue），今天读一个完整的独立二进制：Firecracker 仓库 src/jailer。生产环境不直接跑 firecracker，而是跑 jailer——它以 root 启动，亲手搭一个关 VMM 的笼子，然后把自己降权、exec 成 firecracker。也就是说 jailer 的代码只在启动瞬间活几毫秒，exec 之后进程镜像被完全替换，jailer 不复存在。这种「特权启动器加无特权主体」的拆分你在第 53、54 天已经亲手摸过零件（unshare、seccomp、no_new_privs），今天看工业实现怎么把它们串成一条链。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "入口：命令行参数 --id（VM 唯一标识）、--exec-file（firecracker 二进制路径）、--uid/--gid（降权后的身份），可选 --chroot-base-dir（默认 /srv/jailer）、--netns、--cgroup、--resource-limit；-- 之后的参数原样透传给 firecracker。",
+            "核心结构：没有长期存活的数据结构，核心是一条不可逆的动作序列。jail 路径由参数拼出：<chroot-base>/<exec-file 名>/<id>/root，例如 /srv/jailer/firecracker/vm-59/root；内核镜像、rootfs、API socket 都放在这个 root 里，firecracker 看到的 /vmlinux、/run/firecracker.socket 都是 jail 内路径。",
+            "错误通道：任一步失败就带着错误退出，绝不带着半成品笼子继续 exec——宁可 VM 起不来，也不能让 VMM 在没降权、没 chroot 的状态下跑起来。这是沙箱启动代码的共同纪律：失败关闭（fail closed）。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 核心概念：降权链的顺序就是安全本身"
+        },
+        {
+          "kind": "paragraph",
+          "text": "jailer 的每一步几乎都需要特权，而降权不可逆，所以顺序被特权需求钉死：先做完所有需要 root 的事，最后降权，紧接着 exec。典型链条是：校验参数并清理继承来的 fd 与环境变量；建 jail 目录、把 firecracker 二进制拷入、在 jail 内 mknod 出 /dev/kvm 与 /dev/net/tun 等极少数设备节点；设 cgroup 与 rlimit（如打开文件数上限）；unshare 进新的 mount namespace 并 pivot_root 到 jail（可选再进指定的 netns、新的 pid ns）；chown jail 给目标 uid/gid；setgid 后 setuid 降权；最后 execve。任何一步提前降权，后面的 mknod、pivot_root、写 cgroup 都会因权限不足失败；任何一步漏掉降权直接 exec，VMM 就以 root 裸奔——示例把这条纪律做成了状态机断言。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "为什么拷二进制进 jail 而不是直接 exec 宿主路径：pivot_root 之后宿主文件系统不可见，exec 的目标必须在 jail 内；拷一份也让每个 VM 的二进制互不共享、互不影响。",
+            "为什么只 mknod 两个设备节点：/dev/kvm 是 VMM 的命门，/dev/net/tun 是网络出口；jail 里没有 /dev/mem、没有宿主磁盘节点，VMM 被攻陷后能摸到的设备面就被压到最小。设备节点的所有权与权限也只给降权后的 uid/gid。",
+            "为什么 uid/gid 必须非 0 且每 VM 独占：降到 root 等于没降；多个 VM 共用同一 uid 时，一个 jail 被攻陷就能读另一个 jail 的文件（同 uid 互相可见），独占身份让文件权限成为 VM 之间的隔离墙。",
+            "seccomp 归谁装：过滤器是 firecracker 进程自己在启动后按线程安装的，不是 jailer 的活。分工理由是只有 VMM 本体知道每个线程需要哪些系统调用；jailer 只负责把进程放进笼子并降权。把这条记牢，面试和读源码时都不会张冠李戴。",
+            "id 校验为什么苛刻：id 会拼进文件路径，只放行字母、数字与连字符且限长，../ 之类的穿越在校验期就被拒——凡是拼路径的外部输入，先校验字符集再拼接（示例的 BadId）。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 对照 C：顺序纪律从注释变成类型"
+        },
+        {
+          "kind": "paragraph",
+          "text": "C 版启动器里，这条链就是一串 if (step() < 0) exit(1)，顺序靠注释和 code review 守着，漏一步或调换两步编译器毫无意见。Rust 版 jailer 本身也是顺序执行的函数链，但你可以把纪律再往前推一步：示例用 Step 枚举加 next 指针把合法顺序编码成状态机，跳步、倒序都在运行期被类型化错误拦下；更进一步的写法是 typestate——每一步返回不同类型的计划对象，exec 只在降权后的类型上存在，顺序错误直接编译不过。这正是第 43 天安全抽象在启动链上的样子：把不变量从人的记忆搬进类型系统。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "常见误解一：jailer 在 VM 运行期间一直陪跑。错，exec 后它就不存在了；运行期隔离靠的是它留下的 chroot、namespace、cgroup、uid 和 firecracker 自装的 seccomp，而不是一个守护进程。",
+            "常见误解二：chroot 本身就是安全边界。单独 chroot 对 root 进程形同虚设（root 能轻易逃出）；它必须和降权、mount namespace、pivot_root 组合才成立。jailer 的价值在组合与顺序，不在某一步。",
+            "借用检查器报错读法：仿写时若想在 advance 里同时借 self.next 判断又改 self.next，先把 next 拷成局部变量（Step 是 Copy）再比较赋值——先读后写、缩短借用区间，是这类状态机代码的标准解法，不需要 RefCell。"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "读源码作业姿势：打开 Firecracker 仓库的 src/jailer/src/main.rs，只追一条链——从参数解析到最后的 exec，沿途把每一步标上需要特权还是不需要，验证降权点是否恰好在所有特权动作之后、exec 之前。再对照 docs/jailer.md 的参数表，确认 -- 透传与 jail 内路径的约定。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：仿写降权计划校验器（零外部 crate）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "示例不真去 chroot（那需要 root 且会污染本机），而是把 jailer 的骨架语义抽出来：参数校验（id 字符集、uid/gid 非 0、exec-file 绝对路径）、jail 路径拼接与 jail 内外路径翻译（拒绝 .. 逃逸）、以及不可跳步的降权状态机。真实实现把每一步换成系统调用，顺序纪律完全相同。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "code": "// 第 59 天：仿写 jailer 的降权计划——顺序即安全，exec 必须是最后一步。\nuse std::path::{Component, Path, PathBuf};\n\n#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]\nenum Step {\n    ValidateArgs = 0,   // id / uid / gid / exec-file 先验\n    BuildJail = 1,      // 建 chroot 目录、拷入二进制、mknod 设备节点\n    ApplyLimits = 2,    // cgroup 与 rlimit（需特权，必须在降权前）\n    EnterNamespaces = 3,// mount ns + pivot_root，可选 netns / pid ns\n    DropPrivileges = 4, // setgid -> setuid，不可逆\n    Exec = 5,           // execve 换成 firecracker，永不返回\n}\n\n#[derive(Debug, PartialEq, Eq)]\nenum JailError {\n    BadId,\n    RootIdentity,       // uid 或 gid 为 0：降了个寂寞\n    RelativeExecFile,\n    OutOfOrder { got: Step, want_at_least: Step },\n    EscapesJail,\n}\n\nstruct JailPlan {\n    id: String,\n    uid: u32,\n    gid: u32,\n    exec_file: PathBuf,\n    next: Step, // 下一步允许执行的最小序号\n}\n\nimpl JailPlan {\n    fn new(id: &str, uid: u32, gid: u32, exec_file: &Path) -> Result<Self, JailError> {\n        // id 会拼进路径，只放行字母数字与连字符，杜绝 ../ 穿越\n        if id.is_empty() || id.len() > 64\n            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')\n        {\n            return Err(JailError::BadId);\n        }\n        if uid == 0 || gid == 0 {\n            return Err(JailError::RootIdentity);\n        }\n        if !exec_file.is_absolute() {\n            return Err(JailError::RelativeExecFile);\n        }\n        Ok(Self { id: id.into(), uid, gid, exec_file: exec_file.into(), next: Step::ValidateArgs })\n    }\n\n    fn jail_root(&self) -> PathBuf {\n        // <chroot-base>/<exec-file 名>/<id>/root，默认 base 为 /srv/jailer\n        let name = self.exec_file.file_name().unwrap_or_default();\n        Path::new(\"/srv/jailer\").join(name).join(&self.id).join(\"root\")\n    }\n\n    /// jail 内路径 -> 宿主路径：拒绝 .. 逃逸，API 里的 /vmlinux 只在 jail 里成立\n    fn host_path(&self, jail_path: &Path) -> Result<PathBuf, JailError> {\n        let mut out = self.jail_root();\n        for c in jail_path.components() {\n            match c {\n                Component::RootDir | Component::CurDir => {}\n                Component::Normal(s) => out.push(s),\n                Component::ParentDir | Component::Prefix(_) => return Err(JailError::EscapesJail),\n            }\n        }\n        Ok(out)\n    }\n\n    fn advance(&mut self, step: Step) -> Result<(), JailError> {\n        if step < self.next {\n            return Err(JailError::OutOfOrder { got: step, want_at_least: self.next });\n        }\n        // 跳步也禁止：漏掉 DropPrivileges 直接 Exec 等于以 root 跑 VMM\n        if step != self.next {\n            return Err(JailError::OutOfOrder { got: step, want_at_least: self.next });\n        }\n        self.next = match step {\n            Step::ValidateArgs => Step::BuildJail,\n            Step::BuildJail => Step::ApplyLimits,\n            Step::ApplyLimits => Step::EnterNamespaces,\n            Step::EnterNamespaces => Step::DropPrivileges,\n            Step::DropPrivileges => Step::Exec,\n            Step::Exec => Step::Exec, // exec 后进程已换人，不会再回来\n        };\n        Ok(())\n    }\n}\n\nfn main() {\n    // 合法计划：id 合规、非 root 身份、exec-file 绝对路径\n    let mut plan = JailPlan::new(\"vm-59\", 30000, 30000, Path::new(\"/usr/bin/firecracker\")).unwrap();\n    assert_eq!(plan.jail_root(), Path::new(\"/srv/jailer/firecracker/vm-59/root\"));\n    assert_eq!(\n        plan.host_path(Path::new(\"/run/firecracker.socket\")).unwrap(),\n        Path::new(\"/srv/jailer/firecracker/vm-59/root/run/firecracker.socket\")\n    );\n    println!(\"jail 根：{}，API socket 在宿主上位于 root/run/ 下  OK\", plan.jail_root().display());\n\n    // 参数校验：穿越 id、root 身份、相对路径全部在动手前被拒\n    assert_eq!(JailPlan::new(\"../evil\", 1, 1, Path::new(\"/usr/bin/firecracker\")).err(), Some(JailError::BadId));\n    assert_eq!(JailPlan::new(\"vm1\", 0, 100, Path::new(\"/usr/bin/firecracker\")).err(), Some(JailError::RootIdentity));\n    assert_eq!(JailPlan::new(\"vm1\", 100, 100, Path::new(\"firecracker\")).err(), Some(JailError::RelativeExecFile));\n    assert_eq!(plan.host_path(Path::new(\"/../etc/passwd\")), Err(JailError::EscapesJail));\n    println!(\"坏 id、uid=0、相对 exec-file、.. 逃逸均在校验期被拒  OK\");\n\n    // 顺序纪律：跳过降权直接 exec 被拦；按序走完全程才放行\n    assert_eq!(\n        plan.advance(Step::Exec),\n        Err(JailError::OutOfOrder { got: Step::Exec, want_at_least: Step::ValidateArgs })\n    );\n    assert_eq!((plan.uid, plan.gid), (30000, 30000));\n    for step in [Step::ValidateArgs, Step::BuildJail, Step::ApplyLimits, Step::EnterNamespaces, Step::DropPrivileges] {\n        plan.advance(step).unwrap();\n    }\n    println!(\"跳步 exec 被拒；建 jail -> 限额 -> namespace -> 降权 顺序走通  OK\");\n    plan.advance(Step::Exec).unwrap();\n    println!(\"最后一步 exec：jailer 进程镜像被 firecracker 取代，不再返回  OK\");\n    println!(\"全部通过：特权动作在前、降权在后、exec 收尾\");\n}",
+          "caption": "src/main.rs：参数校验 + jail 路径翻译 + 降权顺序状态机（不真执行系统调用）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo new day59 后把代码放入 src/main.rs，cargo run。预期输出："
+        },
+        {
+          "kind": "code",
+          "lang": "bash",
+          "code": "jail 根：/srv/jailer/firecracker/vm-59/root，API socket 在宿主上位于 root/run/ 下  OK\n坏 id、uid=0、相对 exec-file、.. 逃逸均在校验期被拒  OK\n跳步 exec 被拒；建 jail -> 限额 -> namespace -> 降权 顺序走通  OK\n最后一步 exec：jailer 进程镜像被 firecracker 取代，不再返回  OK\n全部通过：特权动作在前、降权在后、exec 收尾",
+          "caption": "预期输出（已在本机 cargo run + clippy -D warnings 验证通过）"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "跑通示例后加重复步断言：对同一 plan 连续 advance 两次 BuildJail，验证第二次得到 OutOfOrder，并想清真实 jailer 里重复 mknod 或重复 pivot_root 分别会怎样失败",
+            "加 id 边界断言：空字符串、65 个字符、含下划线与含点号的 id 各一条，确认全部 BadId；再想一想为什么下划线这种无害字符也被拒（白名单优于黑名单）",
+            "打开 jailer 源码的 main.rs，找到 setgid/setuid 与 exec 的位置，记下两者之间还有没有别的动作；对照示例状态机，写一句真实实现比仿写多处理的情况（提示：daemonize、关闭继承 fd、清理环境变量）"
+          ],
+          "verification": "cargo run 新旧断言全绿、clippy -D warnings 零警告；能口头说清降权点为什么必须卡在特权动作之后、exec 之前"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "jailer 与 firecracker 是什么关系？exec 之后 jailer 还在吗？",
+          "a": "jailer 是独立的特权启动器：以 root 搭好 chroot、namespace、cgroup 并降权后，exec 成 firecracker。exec 替换整个进程镜像，jailer 不再存在，运行期隔离靠它留下的环境与 firecracker 自装的 seccomp。"
+        },
+        {
+          "q": "降权为什么必须排在 mknod、pivot_root、写 cgroup 之后，又必须排在 exec 之前？",
+          "a": "前面的动作都需要 root 权限，降权不可逆，提前降权会让它们全部因权限不足失败；exec 若在降权之前发生，VMM 就以 root 身份运行，笼子白搭。所以降权点被钉死在所有特权动作之后、exec 之前。"
+        },
+        {
+          "q": "jail 里为什么只放 /dev/kvm 和 /dev/net/tun 两个设备节点？",
+          "a": "最小设备面：kvm 是 VMM 运行必需，tun 是网络出口；不放宿主磁盘、/dev/mem 等节点，VMM 被攻陷后能触达的设备就被压到最少。节点权限也只给降权后的 uid/gid。"
+        },
+        {
+          "q": "seccomp 过滤器是谁安装的，为什么不是 jailer？",
+          "a": "firecracker 本体在启动后按线程自装。只有 VMM 自己知道每个线程需要哪些系统调用，jailer 只负责 chroot、namespace、限额与降权，分工不同。"
+        },
+        {
+          "q": "--id 为什么只放行字母、数字与连字符？uid 为 0 为什么直接拒绝？",
+          "a": "id 会拼进 jail 文件路径，限制字符集可杜绝 ../ 路径穿越，白名单校验在拼接前完成。uid=0 意味着降权后仍是 root，隔离失效，所以校验期直接拒绝，失败关闭。"
+        }
+      ],
+      "checklist": [
+        "能说清 jailer 与 firecracker 的分工，以及 exec 后 jailer 不再存在",
+        "能按序复述降权链并解释降权点的位置为什么不可交换",
+        "示例 cargo run 全绿，能讲清 id 白名单、uid 非 0 与 .. 逃逸三道校验",
+        "在真实源码里追完参数解析到 exec 的调用链并标出降权点"
+      ]
     }
   ]
 }
