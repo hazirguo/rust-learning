@@ -11297,6 +11297,159 @@
         "示例 cargo run 全绿，能讲清 id 白名单、uid 非 0 与 .. 逃逸三道校验",
         "在真实源码里追完参数解析到 exec 的调用链并标出降权点"
       ]
+    },
+    {
+      "dayNumber": 60,
+      "weekNumber": 9,
+      "title": "读源码：Firecracker snapshot——暂停、双文件与脏页增量",
+      "lessonDate": "2026-12-24",
+      "goal": "用三问法拆 snapshot，讲清为什么必须先 Pause、内存文件与状态文件为什么分开、脏页位图如何让增量快照只写改动页，并仿写带版本校验的增量快照器。",
+      "summary": "snapshot 是先暂停再落盘的一致性切面：小而带版本的状态文件装 vCPU/设备状态，大而稀疏的内存文件装 guest 内存；增量靠 KVM 脏页位图只写改动页，恢复靠 mmap 按需缺页，版本对不上宁可拒绝。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "detail": "读第 1 节：入口、核心结构、错误通道，以及它和第 57 天 vm-memory 的关系",
+              "label": "三问法拆 snapshot",
+              "minutes": "10 分钟"
+            },
+            {
+              "detail": "读第 2 节：Pause、双文件、脏页增量、mmap 恢复、版本校验各自解决什么问题",
+              "label": "核心概念",
+              "minutes": "20 分钟"
+            },
+            {
+              "detail": "读第 3 节：core dump 式整内存拷贝 vs 结构化状态加脏页位图，常见误解",
+              "label": "对照 C",
+              "minutes": "5 分钟"
+            },
+            {
+              "detail": "cargo run 跑通仿写示例，再做跟练加一条连续两次增量与越界页断言",
+              "label": "敲代码",
+              "minutes": "25 分钟"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 三问法：snapshot 不是存档按钮，而是一致性切面"
+        },
+        {
+          "kind": "paragraph",
+          "text": "昨天读的 jailer 解决 VM 怎么安全地生，今天读 snapshot 解决 VM 怎么被冻结、搬走、再原地复活。Firecracker 的快照由两个文件组成：内存文件装 guest 的全部 RAM，状态文件装 vCPU 寄存器、设备状态等结构化信息。拍之前必须先通过 API 把 VM 置为 Paused，恢复时则在一个全新的 firecracker 进程里加载这两个文件，再 resume。整个设计的目标是快：全量快照的成本主要是写内存，增量快照只写改动页，恢复靠 mmap 按需缺页而不是先把几 GB 内存读完。"
+        },
+        {
+          "items": [
+            "入口：创建走 PUT /snapshot/create，参数含 snapshot_type（Full 或 Diff）、snapshot_path（状态文件）、mem_file_path（内存文件）；恢复走 PUT /snapshot/load，参数含两个文件路径、是否开启脏页跟踪、是否恢复后立即 resume。前提动作是 PATCH /vm 把状态置为 Paused，没暂停直接创建会被拒绝。",
+            "核心结构：状态文件是 serde 序列化出的 MicrovmState 一类结构（VM 配置、vCPU 状态、设备状态），带格式版本号，体积小；内存文件是 guest 物理内存的平铺镜像，体积等于 RAM 大小但通常是稀疏文件，未触碰的页不占磁盘。两者的分工对应第 57 天的地址翻译：内存文件按 guest 物理地址偏移排布，恢复时重新 mmap 回 guest 地址空间。",
+            "错误通道：未暂停、脏页跟踪未开启却要增量、状态文件版本不兼容、内存文件大小与配置对不上，全部在创建或恢复期显式报错并拒绝执行。恢复失败宁可 VM 起不来，也不能带着半份状态 resume——和 jailer 一样是失败关闭。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 核心概念：五个设计点，各挡一个坑"
+        },
+        {
+          "kind": "paragraph",
+          "text": "把 snapshot 拆开看，每个设计点都在回答一个具体问题。先 Pause 回答一致性：vCPU 还在跑时拍内存，拍到的寄存器指向的指令和内存内容可能差了几个周期，恢复出来就是一台自相矛盾的机器；暂停后所有 vCPU 线程停在确定位置，内存与寄存器才是同一个时刻的切面。双文件回答体积与演进：内存是大块不透明字节，适合稀疏文件加 mmap；状态是小块结构化数据，需要版本号和兼容性校验，混在一个文件里两种需求互相拖累。"
+        },
+        {
+          "items": [
+            "脏页增量：创建 VM 或恢复时开启 track_dirty_pages，KVM 用硬件页表脏位记录 guest 写过哪些页，VMM 通过 KVM_GET_DIRTY_LOG 取位图。Diff 快照只把脏页写入内存文件对应偏移，拍完清位图，下一次增量只算新改动。代价是开启跟踪本身有少量运行期开销，且增量文件单独不是完整镜像，要与基底全量合并（官方 snapshot-editor 的 rebase）后才能恢复，示例的 rebase 函数就是这一步。",
+            "mmap 恢复：恢复时内存文件以 MAP_PRIVATE 映射进 guest 地址空间，页在 guest 首次访问时才从文件缺页读入，写时复制。所以恢复延迟与 RAM 大小基本无关，几 GB 的 VM 也能毫秒级 resume，代价是运行期前段会有缺页抖动。更进一步的 userfaultfd 后端把缺页处理交给外部进程，可以做按需从远端拉页的懒加载恢复。",
+            "版本校验：状态文件带格式版本，恢复的 firecracker 版本必须能读这个格式，跨大版本通常不保证兼容。CPU 型号、内核版本、设备配置也要对得上，快照不是跨机器随便搬的集装箱；同构机群内迁移和克隆才是它的主场。",
+            "克隆的连带问题：从同一快照恢复出多台 VM，它们内存内容相同、随机数种子和网络身份也相同，上层必须在 resume 后做重新播种、改 MAC/IP 等去重动作。快照只保证机器状态一致，不保证业务身份唯一，这条边界在沙箱场景里尤其要记牢。",
+            "与沙箱的关系：预热快照是 Agent 沙箱冷启动优化的常用手段——把装好运行时、拉好依赖的 VM 拍成快照，来任务时直接恢复 resume，省掉开机和初始化。代价是快照文件就是一份完整内存镜像，里面可能含凭据与数据，它的存储和分发要按敏感资产管。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "heading",
+          "text": "3. 对照 C：从整内存 dump 到类型化状态"
+        },
+        {
+          "kind": "paragraph",
+          "text": "C 世界里最接近的东西是 core dump 加进程检查点：把地址空间整段写出，恢复时整段读回。Firecracker 的做法精细两层：一是状态部分不是裸内存转储，而是 serde 序列化的类型化结构，字段增删有版本号把关，读错格式在反序列化期就报错，而不是恢复后随机崩；二是内存部分用脏页位图把增量成本从 RAM 大小降到改动量，恢复用 mmap 把读成本摊到缺页上。示例把这套骨架缩到 4 页内存：状态文件是带 version 的 VmState，增量是稀疏的 (页号, 页内容) 列表，rebase 合并后才能 restore。"
+        },
+        {
+          "items": [
+            "常见误解一：增量快照文件可以直接恢复。错，它只有脏页，缺了基底的未改动页就是一台内存千疮百孔的机器，必须先 rebase 合并或按官方工具链处理。",
+            "常见误解二：快照等于备份，可以跨版本长期保存。状态格式随版本演进，官方只保证有限的兼容窗口；快照定位是快速克隆与迁移，不是归档格式。",
+            "常见误解三：拍快照不用停机，边跑边拷就行。Firecracker 的模型是先 Pause 再拍，停顿时间约等于写脏页的时间；边跑边拷的 pre-copy 是另一类迁移方案，不在这个 API 里。",
+            "借用检查器报错读法：仿写时若在 snapshot_diff 里一边迭代 self.dirty 一边改 self.mem 或清位图，会撞上借用冲突。先把脏页收集成独立的 Vec（示例的 collect），再清位图——先快照出数据、再改状态，和真实实现先取位图再写文件的顺序同理。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "callout",
+          "text": "读源码作业姿势：打开 Firecracker 仓库 docs/snapshotting/snapshot-support.md 先读支持矩阵与限制，再追 src/vmm/src/persist.rs 里 MicrovmState 的定义与版本号，最后看 snapshot 创建时如何从 vm-memory 的区域里写内存文件、脏页位图从哪取。验证三件事：Pause 检查在哪一层、状态文件版本在哪校验、Diff 时未脏页到底写不写。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：仿写增量快照器（零外部 crate）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "示例把真实实现的骨架语义抽出来：4 页内存、脏页位图、暂停门禁、全量与增量两种快照、rebase 合并、带版本校验的恢复。真实实现把页换成 4 KiB、位图换成 KVM dirty log、状态换成 serde 序列化，纪律完全相同。"
+        },
+        {
+          "caption": "src/main.rs 完整代码",
+          "code": "// 第 60 天：仿写 Firecracker snapshot 的骨架——先暂停、双文件、脏页增量、版本校验。\nconst PAGE: usize = 16; // 真实实现是 4 KiB 页，这里缩小方便打印\nconst FORMAT_VERSION: u32 = 3; // 状态文件格式版本，恢复时必须兼容\n\n#[derive(Debug, PartialEq, Eq)]\nenum SnapError {\n    NotPaused,          // vCPU 还在跑就拍快照：内存与寄存器对不上\n    DirtyTrackingOff,   // 没开脏页跟踪却要增量快照：不知道哪些页改过\n    VersionMismatch { got: u32, want: u32 },\n    PageOutOfRange(usize),\n}\n\n/// 状态文件：小而结构化（真实实现用 serde 序列化 vCPU/设备状态，带版本号）。\n#[derive(Clone, Debug, PartialEq, Eq)]\nstruct VmState {\n    version: u32,\n    rip: u64,          // 仿写一个寄存器，代表 vCPU 状态\n    device_counter: u64, // 代表设备状态，如 virtio 队列位置\n}\n\n/// 增量内存文件：只装脏页，(页号, 页内容) 稀疏列表，单独不是完整镜像。\ntype DiffMem = Vec<(usize, [u8; PAGE])>;\n\nstruct MicroVm {\n    mem: Vec<[u8; PAGE]>,\n    dirty: Vec<bool>, // 脏页位图：真实实现来自 KVM 的 dirty log\n    track_dirty: bool,\n    paused: bool,\n    rip: u64,\n    device_counter: u64,\n}\n\nimpl MicroVm {\n    fn new(pages: usize, track_dirty: bool) -> Self {\n        Self {\n            mem: vec![[0; PAGE]; pages],\n            dirty: vec![false; pages],\n            track_dirty,\n            paused: false,\n            rip: 0x1000,\n            device_counter: 0,\n        }\n    }\n\n    /// guest 写内存：顺带在脏页位图上打点（真实实现由 KVM 硬件跟踪完成）。\n    fn guest_write(&mut self, page: usize, byte: u8) -> Result<(), SnapError> {\n        let slot = self.mem.get_mut(page).ok_or(SnapError::PageOutOfRange(page))?;\n        slot[0] = byte;\n        if self.track_dirty {\n            self.dirty[page] = true;\n        }\n        self.rip += 4;\n        self.device_counter += 1;\n        Ok(())\n    }\n\n    fn state(&self) -> VmState {\n        VmState { version: FORMAT_VERSION, rip: self.rip, device_counter: self.device_counter }\n    }\n\n    /// 全量快照：状态文件 + 完整内存文件。拍完清脏位图，作为增量基底。\n    fn snapshot_full(&mut self) -> Result<(VmState, Vec<[u8; PAGE]>), SnapError> {\n        if !self.paused {\n            return Err(SnapError::NotPaused);\n        }\n        let out = (self.state(), self.mem.clone());\n        self.dirty.iter_mut().for_each(|d| *d = false);\n        Ok(out)\n    }\n\n    /// 增量快照：只写脏页。拍完同样清位图，下一次增量只算新改动。\n    fn snapshot_diff(&mut self) -> Result<(VmState, DiffMem), SnapError> {\n        if !self.paused {\n            return Err(SnapError::NotPaused);\n        }\n        if !self.track_dirty {\n            return Err(SnapError::DirtyTrackingOff);\n        }\n        let diff: DiffMem = self.dirty.iter().enumerate()\n            .filter(|(_, d)| **d)\n            .map(|(i, _)| (i, self.mem[i]))\n            .collect();\n        let out = (self.state(), diff);\n        self.dirty.iter_mut().for_each(|d| *d = false);\n        Ok(out)\n    }\n\n    /// 恢复：先校验状态文件版本，再把（已合并的）内存装回去。\n    fn restore(state: &VmState, mem: Vec<[u8; PAGE]>) -> Result<Self, SnapError> {\n        if state.version != FORMAT_VERSION {\n            return Err(SnapError::VersionMismatch { got: state.version, want: FORMAT_VERSION });\n        }\n        let pages = mem.len();\n        Ok(Self {\n            mem,\n            dirty: vec![false; pages],\n            track_dirty: true,\n            paused: true, // 恢复后先保持暂停，确认无误再 resume\n            rip: state.rip,\n            device_counter: state.device_counter,\n        })\n    }\n}\n\n/// rebase：把增量页覆盖到基底内存上，得到可直接恢复的完整镜像。\nfn rebase(mut base: Vec<[u8; PAGE]>, diff: &DiffMem) -> Vec<[u8; PAGE]> {\n    for (i, page) in diff {\n        base[*i] = *page;\n    }\n    base\n}\n\nfn main() {\n    let mut vm = MicroVm::new(4, true);\n    vm.guest_write(0, 0xAA).unwrap();\n    vm.guest_write(2, 0xBB).unwrap();\n\n    // 没暂停就拍：拒绝，快照必须是一致性切面\n    assert_eq!(vm.snapshot_full().unwrap_err(), SnapError::NotPaused);\n    println!(\"未暂停拍快照 -> 拒绝 NotPaused\");\n\n    vm.paused = true;\n    let (state1, mem1) = vm.snapshot_full().unwrap();\n    println!(\"全量快照: 状态 v{} rip={:#x}, 内存 {} 页\", state1.version, state1.rip, mem1.len());\n\n    // 恢复运行，只改一页，再拍增量\n    vm.paused = false;\n    vm.guest_write(2, 0xCC).unwrap();\n    vm.paused = true;\n    let (state2, diff) = vm.snapshot_diff().unwrap();\n    println!(\"增量快照: 只写 {} 页 (页号 {:?}), 其余页沿用基底\",\n        diff.len(), diff.iter().map(|(i, _)| i).collect::<Vec<_>>());\n    assert_eq!(diff.len(), 1);\n\n    // 增量不能单独恢复：先 rebase 合并到基底，再恢复\n    let merged = rebase(mem1, &diff);\n    let restored = MicroVm::restore(&state2, merged).unwrap();\n    assert_eq!(restored.mem[0][0], 0xAA); // 基底页保留\n    assert_eq!(restored.mem[2][0], 0xCC); // 脏页是新值\n    assert!(restored.paused);\n    println!(\"rebase + 恢复: 页0={:#x} 页2={:#x}, rip={:#x}, 恢复后保持暂停\",\n        restored.mem[0][0], restored.mem[2][0], restored.rip);\n\n    // 版本对不上：宁可拒绝恢复，也不要把旧格式硬塞进新结构\n    let old = VmState { version: 2, ..state2 };\n    assert!(matches!(MicroVm::restore(&old, vec![[0; PAGE]]),\n        Err(SnapError::VersionMismatch { got: 2, want: 3 })));\n    println!(\"旧版本状态文件 -> 拒绝 VersionMismatch\");\n\n    // 没开脏页跟踪的 VM 拍不了增量\n    let mut blind = MicroVm::new(2, false);\n    blind.paused = true;\n    assert_eq!(blind.snapshot_diff().unwrap_err(), SnapError::DirtyTrackingOff);\n    println!(\"未开脏页跟踪拍增量 -> 拒绝 DirtyTrackingOff\");\n    println!(\"全部断言通过\");\n}\n",
+          "kind": "code",
+          "lang": "rust"
+        },
+        {
+          "kind": "paragraph",
+          "text": "预期输出：未暂停拍快照 -> 拒绝 NotPaused；全量快照: 状态 v3 rip=0x1008, 内存 4 页；增量快照: 只写 1 页 (页号 [2]), 其余页沿用基底；rebase + 恢复: 页0=0xaa 页2=0xcc, rip=0x100c, 恢复后保持暂停；旧版本状态文件 -> 拒绝 VersionMismatch；未开脏页跟踪拍增量 -> 拒绝 DirtyTrackingOff；全部断言通过。"
+        },
+        {
+          "caption": "运行方法（新建临时工程，把上面代码放进 src/main.rs）",
+          "code": "cargo new day60 && cd day60\n# 把示例写入 src/main.rs 后：\ncargo run\ncargo clippy -- -D warnings",
+          "kind": "code",
+          "lang": "bash"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "跑通示例，确认输出与预期一致，重点看增量只写 1 页、rebase 后页 0 保留基底值、页 2 是新值。",
+            "加连续两次增量：第一次增量后 resume 再改页 1，第二次增量应只含页 1；断言两次增量页号不重叠，验证拍完清位图的语义。",
+            "加越界断言：guest_write(99, 0) 应返回 PageOutOfRange(99) 而不是 panic，并说明真实实现里 guest 地址越界为什么必须走错误通道。",
+            "选做：给 VmState 加一个字段（如 vm_id），把 FORMAT_VERSION 升到 4，观察旧状态文件被拒绝，并写一句注释说明真实项目里这种格式演进靠什么兼容窗口兜底。"
+          ],
+          "verification": "cargo run 输出与预期一致且新增断言全部通过；cargo clippy -- -D warnings 零警告；能口头讲清 Pause、双文件、脏页、rebase、版本校验各自挡什么坑。"
+        }
+      ],
+      "quiz": [
+        {
+          "a": "vCPU 还在跑时内存和寄存器不在同一时刻：寄存器指向的指令可能还没执行完、内存已被改过，恢复出的机器自相矛盾。Pause 让所有 vCPU 停在确定位置，内存加寄存器才构成一致性切面。边跑边拷需要 pre-copy 式的多轮迭代收敛，是另一类迁移方案，Firecracker 的 snapshot API 不做这个。",
+          "q": "为什么拍快照前必须先 Pause？边跑边拷内存会出什么问题？"
+        },
+        {
+          "a": "内存文件装 guest 全部 RAM，是大块不透明字节，按 guest 物理偏移平铺、稀疏存储、恢复时 mmap 按需缺页；状态文件装 vCPU 寄存器和设备状态等结构化数据，体积小、serde 序列化、带格式版本号做兼容校验。分开让两种截然不同的需求各自优化，混在一起互相拖累。",
+          "q": "内存文件和状态文件为什么分开？各自装什么、有什么特性？"
+        },
+        {
+          "a": "靠创建或恢复时开启的脏页跟踪：KVM 用硬件页表脏位记录 guest 写过的页，VMM 取 dirty log 位图，只写脏页，拍完清位图。增量文件只有脏页、不是完整镜像，不能直接恢复，必须先与基底全量合并（rebase）得到完整内存再恢复。",
+          "q": "增量（Diff）快照靠什么知道哪些页改过？增量文件能直接恢复吗？"
+        },
+        {
+          "a": "内存文件以 MAP_PRIVATE mmap 进 guest 地址空间，页在 guest 首次访问时才缺页读入、写时复制，不必预先读完几 GB。代价是 resume 后前段运行有缺页抖动；userfaultfd 后端可把缺页交给外部进程做懒加载，进一步摊薄或转移这个成本。",
+          "q": "恢复为什么能做到与 RAM 大小基本无关的延迟？代价是什么？"
+        },
+        {
+          "a": "保证机器状态一致：内存、寄存器、设备状态与拍快照时相同，省掉开机初始化。没保证业务身份唯一：随机数种子、MAC/IP、机器 ID 都相同，上层必须在 resume 后重新播种和改身份；另外快照文件含完整内存，可能带凭据，要按敏感资产保管。",
+          "q": "从同一快照克隆出多台沙箱 VM，快照保证了什么、没保证什么？"
+        }
+      ],
+      "checklist": [
+        "能讲清 Pause、双文件、脏页增量、mmap 恢复、版本校验各自解决什么问题",
+        "能说清增量文件为什么不能直接恢复、rebase 在合并什么",
+        "示例 cargo run 输出与预期一致，clippy -D warnings 零警告",
+        "跟练的连续两次增量与越界页断言已加并通过",
+        "能把预热快照与 Agent 沙箱冷启动优化、克隆去重问题联系起来讲一遍"
+      ]
     }
   ]
 }
