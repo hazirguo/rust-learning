@@ -11450,6 +11450,143 @@
         "跟练的连续两次增量与越界页断言已加并通过",
         "能把预热快照与 Agent 沙箱冷启动优化、克隆去重问题联系起来讲一遍"
       ]
+    },
+    {
+      "dayNumber": 61,
+      "weekNumber": 9,
+      "title": "读源码：Cloud Hypervisor vm-virtio——VirtioDevice 契约与队列激活",
+      "lessonDate": "2026-12-25",
+      "goal": "用三问法拆 Cloud Hypervisor 的 vm-virtio，讲清 transport 与 device 为什么分开、feature 协商与队列激活的顺序，并仿写一个 virtio-rng 式的最小设备契约。",
+      "summary": "vm-virtio 把设备拆成两半：transport（MMIO/PCI）只管发现、协商与敲门，VirtioDevice 只管 feature、队列与请求处理；先协商 feature、再 activate 队列，顺序错了设备就拒绝干活。",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "三问法拆 vm-virtio",
+              "minutes": "10 分钟",
+              "detail": "读第 1 节：入口、核心结构、错误通道，以及它和第 58 天 virtio-queue 的关系"
+            },
+            {
+              "label": "核心概念",
+              "minutes": "20 分钟",
+              "detail": "读第 2 节：transport 与 device 分工、feature 协商、config space、activate、reset"
+            },
+            {
+              "label": "对照 C 与 Firecracker",
+              "minutes": "5 分钟",
+              "detail": "读第 3 节：vtable 式契约、两种 VMM 的设备模型差异、常见误解"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "25 分钟",
+              "detail": "cargo run 跑通仿写示例，再做跟练加一条 reset 与队列尺寸校验"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 三问法：先找契约，再找设备"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 58 天你拆的是 virtio-queue——描述符链与 avail/used 双环，那是数据通路。今天往上走一层：谁把队列交给设备、谁告诉 guest 这是什么设备、feature 怎么谈？在 Cloud Hypervisor 里这层叫 vm-virtio，它不实现某个具体设备，而是定义所有 virtio 设备共同遵守的契约：一个 VirtioDevice trait 加上 MMIO / PCI 两种 transport。读这类代码不要从某个 net/block 设备钻进去，先抓三问。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "入口在哪：guest 驱动写 transport 的寄存器（MMIO 地址或 PCI 配置空间），transport 解析后转调设备的 trait 方法；设备自己从不直接面对 guest 的寄存器访问。",
+            "核心结构是什么：VirtioDevice trait（device_type、device_features、ack_features、queue_sizes、activate、reset 等方法），外加每个设备自己的状态结构。",
+            "错误怎么走：协商或激活失败返回错误给 transport，guest 看到的是设备状态位里的 FAILED / NEEDS_RESET，而不是 VMM 进程崩溃——guest 是不可信输入方，这条边界和第 59 天 jailer 的降权逻辑同源。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 五个概念：分工、协商、配置、激活、复位"
+        },
+        {
+          "kind": "paragraph",
+          "text": "transport 与 device 分工。virtio 规范允许同一设备挂在 MMIO、PCI 甚至 channel I/O 上，区别只在发现方式和寄存器布局。把 transport 独立出来，net/block/rng/console 各写一份设备逻辑就能跑在两种总线上；反过来 transport 只认 trait，不关心队列里装的是网包还是磁盘块。C 里这就是 ops 结构体加 bus 驱动的分层，Rust 用 trait 把这张函数指针表变成编译期检查的契约：少实现一个方法直接编译不过，而不是运行时空指针。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "feature 协商是位掩码握手：设备先声明 device_features，驱动只能 ack 其中子集，ack 了没声明的位必须拒绝。VERSION_1 这类位决定驱动按哪代规范说话，谈不拢就停在协商阶段，绝不能带病激活。",
+            "config space 是设备的自述区：网卡的 MAC、块设备的容量、console 的端口数都从这里读，布局由设备类型决定。transport 只负责把读写转发到设备的 read_config / write_config，偏移与长度校验在设备侧做——guest 给的偏移永远不可信。",
+            "activate 是队列交接时刻：驱动把每条队列的地址与尺寸写进 transport，transport 凑齐后一次性调 activate，把 Queue 对象、guest 内存句柄、中断回调交给设备。此后设备才可以碰 avail 环；激活前处理请求等于读未初始化的共享内存。",
+            "reset 要能回到原点：guest 写 reset 后设备必须停掉队列处理、清掉已 ack 的 feature，回到可重新协商的状态。热重启、驱动卸载重载都走这条路，reset 不干净是虚拟化里最隐蔽的一类 bug——旧队列地址被新驱动复用。",
+            "中断是反向敲门：设备填完 used 环后通过 transport 给的回调注入中断（或写 eventfd 由 VMM 线程转发），设备不直接操作 KVM 的 irqchip——又一次分工，设备只说「有活干完了」。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 对照 C 与 Firecracker：同一规范，两种取舍"
+        },
+        {
+          "kind": "paragraph",
+          "text": "C 写的 QEMU 里对应物是 VirtIODevice 加 VirtioBus，ops 表靠约定和运行时检查；Rust 版把契约前移到 trait，借用检查器顺带管住了队列所有权——activate 把 Queue 按值移交设备，transport 手里不再留别名，想双写都写不出来。Firecracker 的设备模型更收敛：只支持 MMIO transport、设备种类砍到 net/block/vsock/balloon 等少数几个，因为它的目标是极简 microVM；Cloud Hypervisor 面向通用云主机，PCI transport、热插拔、更全的设备集都要。读源码时把这条取舍线记牢：同一份 virtio 规范，产品定位决定了契约的宽度。"
+        },
+        {
+          "kind": "callout",
+          "text": "常见误解：以为 activate 只是设个标志位。实际上它是所有权交接点——队列、内存、中断回调在这一刻从 transport 移交设备；顺序必须是先协商 feature、再激活，feature 没谈拢就激活，等于按未确认的协议解析 guest 内存。示例里未激活就 fill 返回 NotActivated，就是把这条不变量写进了类型与返回值。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 仿写示例：最小 VirtioDevice 契约加 rng 设备"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面把契约压缩到骨架：trait 管协商与激活，RngDevice 只管填随机字节。真实代码里 buf 是描述符链指向的 guest 内存、fill 后要写 used 环并敲中断，这里用普通切片模拟一条可写描述符。新建 cargo 工程，把代码放进 src/main.rs 后 cargo run。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "src/main.rs：VirtioDevice 契约、feature 协商校验、未激活拒绝处理请求",
+          "code": "// 仿写 vm-virtio 的核心契约：transport 只管协商与激活，\n// 设备只管 feature、队列数与请求处理。真实项目里队列是共享内存环，\n// 这里用 Vec<u8> 模拟一条可写描述符链。\nconst FEATURE_VERSION_1: u64 = 1 << 32;\nconst FEATURE_RNG_REQUEST: u64 = 1 << 0;\n\n#[derive(Debug, PartialEq)]\nenum DeviceError {\n    UnknownFeature(u64),\n    NotActivated,\n    WrongQueueCount { expected: usize, got: usize },\n}\n\ntrait VirtioDevice {\n    fn device_type(&self) -> u32;\n    fn device_features(&self) -> u64;\n    fn queue_sizes(&self) -> &[u16];\n    fn ack_features(&mut self, acked: u64) -> Result<(), DeviceError> {\n        let unknown = acked & !self.device_features();\n        if unknown != 0 {\n            return Err(DeviceError::UnknownFeature(unknown));\n        }\n        self.set_acked(acked);\n        Ok(())\n    }\n    fn set_acked(&mut self, acked: u64);\n    fn acked_features(&self) -> u64;\n    fn activate(&mut self, queues: &[u16]) -> Result<(), DeviceError>;\n    fn is_activated(&self) -> bool;\n}\n\nstruct RngDevice {\n    acked: u64,\n    activated: bool,\n    state: u64,\n}\n\nimpl RngDevice {\n    fn new(seed: u64) -> Self {\n        Self { acked: 0, activated: false, state: seed | 1 }\n    }\n    // guest 把空 buffer 放进 avail 环，设备填满后写 used 环并敲中断。\n    fn fill(&mut self, buf: &mut [u8]) -> Result<usize, DeviceError> {\n        if !self.activated {\n            return Err(DeviceError::NotActivated);\n        }\n        for byte in buf.iter_mut() {\n            // xorshift64：确定性伪随机，只为演示数据通路\n            self.state ^= self.state << 13;\n            self.state ^= self.state >> 7;\n            self.state ^= self.state << 17;\n            *byte = (self.state >> 32) as u8;\n        }\n        Ok(buf.len())\n    }\n}\n\nimpl VirtioDevice for RngDevice {\n    fn device_type(&self) -> u32 { 4 } // virtio-rng 的设备类型号\n    fn device_features(&self) -> u64 { FEATURE_VERSION_1 | FEATURE_RNG_REQUEST }\n    fn queue_sizes(&self) -> &[u16] { &[64] } // 一条 requestq\n    fn set_acked(&mut self, acked: u64) { self.acked = acked; }\n    fn acked_features(&self) -> u64 { self.acked }\n    fn activate(&mut self, queues: &[u16]) -> Result<(), DeviceError> {\n        if queues.len() != self.queue_sizes().len() {\n            return Err(DeviceError::WrongQueueCount {\n                expected: self.queue_sizes().len(),\n                got: queues.len(),\n            });\n        }\n        self.activated = true;\n        Ok(())\n    }\n    fn is_activated(&self) -> bool { self.activated }\n}\n\nfn main() {\n    let mut dev = RngDevice::new(0x9e37_79b9_7f4a_7c15);\n    println!(\"device_type={} queues={:?}\", dev.device_type(), dev.queue_sizes());\n\n    // 驱动只能 ack 设备声明过的 feature，多 ack 一位就被拒绝\n    let bad = dev.ack_features(FEATURE_VERSION_1 | (1 << 20));\n    println!(\"ack unknown feature: {bad:?}\");\n    dev.ack_features(FEATURE_VERSION_1 | FEATURE_RNG_REQUEST).unwrap();\n    println!(\"acked=0x{:x}\", dev.acked_features());\n\n    // 未激活就处理请求：transport 还没把队列交过来\n    let mut buf = [0u8; 8];\n    println!(\"fill before activate: {:?}\", dev.fill(&mut buf));\n\n    dev.activate(&[64]).unwrap();\n    println!(\"activated={}\", dev.is_activated());\n    let used = dev.fill(&mut buf).unwrap();\n    println!(\"used_len={used} bytes={buf:02x?}\");\n    assert!(buf.iter().any(|b| *b != 0));\n}\n"
+        },
+        {
+          "kind": "paragraph",
+          "text": "预期输出：device_type=4 queues=[64]；ack unknown feature: Err(UnknownFeature(1048576))；acked=0x100000001；fill before activate: Err(NotActivated)；activated=true；used_len=8 bytes=[ae, b9, 91, 0c, e0, ce, 44, 2e]。运行方法：cargo new day61 后替换 src/main.rs，执行 cargo run，再跑 cargo clippy -- -D warnings 应零警告。"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "跑通示例后，给 trait 加 reset 方法：清掉 acked 与 activated，reset 后 fill 再次返回 NotActivated，重新 ack 加 activate 后恢复可用，打印三段状态。",
+            "在 activate 里校验队列尺寸：传入尺寸超过 queue_sizes 声明值时返回新的 DeviceError 变体，并写一条断言覆盖它。",
+            "对照第 58 天的笔记，用三句话写下：transport、VirtioDevice、Queue 三者各自拥有什么、谁把什么移交给谁。"
+          ],
+          "verification": "cargo run 输出含 reset 后拒绝、重新激活后成功两行；尺寸超限的断言通过；cargo clippy -- -D warnings 零警告；三句话能说清所有权交接方向。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "transport 与 VirtioDevice 为什么要分开？合并成一个结构会失去什么？",
+          "a": "同一设备要能挂 MMIO 与 PCI 两种总线，发现与寄存器布局的差异全在 transport，设备逻辑只写一份。合并后每种总线都要复制设备逻辑，或者设备里塞满总线判断；分开后 transport 只认 trait，设备只认队列与请求，各自可独立演进与测试。"
+        },
+        {
+          "q": "驱动 ack 了设备没声明的 feature 位，为什么必须拒绝而不是忽略？",
+          "a": "feature 位是协议版本与能力开关，驱动 ack 说明它将按该能力组织队列与数据格式。设备若忽略，驱动以为谈妥了、按新格式写描述符，设备却按旧格式解析，共享内存里的数据会被误读。协商阶段拒绝是把不一致挡在碰 guest 内存之前。"
+        },
+        {
+          "q": "activate 在所有权意义上发生了什么？为什么不能在协商前激活？",
+          "a": "activate 是交接点：Queue、guest 内存句柄与中断回调从 transport 按值移交设备，此后只有设备能碰 avail/used 环。协商决定数据格式与队列语义，未谈拢就激活等于按未确认的协议解析不可信的 guest 内存。"
+        },
+        {
+          "q": "reset 不干净会出什么隐蔽 bug？",
+          "a": "旧的已 ack feature 或队列地址残留，驱动卸载重载或 guest 热重启后，新驱动可能复用旧队列地址，或设备按上一轮协商的格式处理新请求，表现为偶发数据错乱而非立即崩溃。reset 必须停队列、清协商状态，回到可重新握手的原点。"
+        },
+        {
+          "q": "Firecracker 与 Cloud Hypervisor 的设备模型差异源于什么？",
+          "a": "产品定位。Firecracker 做极简 microVM，只留 MMIO transport 与少数设备，契约窄、攻击面小；Cloud Hypervisor 做通用云主机，需要 PCI、热插拔与完整设备集。同一 virtio 规范，定位决定契约宽度。"
+        }
+      ],
+      "checklist": [
+        "能讲清 transport、VirtioDevice、Queue 三者的分工与所有权交接方向",
+        "能说清 feature 协商、config space、activate、reset 各自解决什么问题",
+        "示例 cargo run 输出与预期一致，clippy 零警告",
+        "跟练的 reset 与队列尺寸校验都已实现并有断言覆盖",
+        "能对比 Firecracker 与 Cloud Hypervisor 设备模型宽窄的取舍来源"
+      ]
     }
   ]
 }
