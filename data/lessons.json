@@ -11727,6 +11727,158 @@
         "跟练加固项完成且 clippy 零警告",
         "能说清仿写砍掉的三件真实机制各自解决什么问题"
       ]
+    },
+    {
+      "dayNumber": 63,
+      "weekNumber": 9,
+      "title": "第九周复盘：读源码自测与调用链验收",
+      "lessonDate": "2026-12-27",
+      "goal": "把本周五个模块串成一条完整链路，能口头讲清每个模块的入口、核心结构与错误处理",
+      "summary": "读源码的验收不是记住文件名，而是能沿一条请求讲清：jailer 先降权、设备先协商再激活、队列传下标、内存经 GPA 翻译、快照是暂停后的一致性切面",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "回顾地图",
+              "minutes": "10 分钟",
+              "detail": "读第 1 节：五模块各用一句话复述，答不出就回翻对应天"
+            },
+            {
+              "label": "核心串联",
+              "minutes": "15 分钟",
+              "detail": "读第 2、3 节：沿一次 virtio 请求走完五模块，核对三问法"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "20 分钟",
+              "detail": "cargo run 跑通串联示例，观察未激活、正常链、空洞链三种结局"
+            },
+            {
+              "label": "跟练与自测",
+              "minutes": "15 分钟",
+              "detail": "做跟练的口头验收，再闭卷答自测题后展开核对"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 本周地图：五模块各一句话"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "vm-memory（第 57 天）：GuestAddress 是 GPA 的 newtype，GuestMemory 把 GPA 路由到 region，空洞、跨界、溢出在校验期整笔裁决，mmap 只是后端。",
+            "virtio-queue（第 58 天）：desc 表、avail 环、used 环三件套是共享内存里的无锁协议，环里传链头下标，数据留在 guest 内存，链长上限挡成环。",
+            "Firecracker jailer（第 59 天）：独立二进制以 root 建 chroot、放设备节点、设限额、进 namespace，最后降权并 exec 成 firecracker；seccomp 由 firecracker 自己装。",
+            "Firecracker snapshot（第 60 天）：先 Pause 再落盘的一致性切面，小而带版本的状态文件与大而稀疏的内存文件分开，增量靠 KVM 脏页位图。",
+            "Cloud Hypervisor vm-virtio（第 61 天）：transport 只管发现、协商与敲门，VirtioDevice 只管 feature、队列与请求；先协商、再 activate，顺序错了拒绝干活。",
+            "仿写（第 62 天）：只保留契约、砍掉工程，链遍历防环、WRITE 是设备视角、used.len 是实际写入字节数。"
+          ]
+        },
+        {
+          "kind": "paragraph",
+          "text": "本周的方法是三问法：入口在哪、核心结构是什么、错误怎么走。清单的验收标准也是这三问：每个模块能口头讲清入口、核心结构、错误处理方式。今天不学新知识，只验收这三问，并把五模块串成一条链——孤立记住每个模块不算读懂，能说清它们在一次请求里谁先谁后、谁给谁什么，才算。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 一次请求的完整旅程"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "启动期（jailer）：进程还没跑 guest 代码，特权动作必须在降权前做完，降权必须在 exec 前完成。顺序不可交换，因为降权是单向门——这和 C 里 setuid 后无法再 mknod 是同一条物理规律，Rust 只是把计划做成可校验的数据。",
+            "协商期（vm-virtio）：驱动经 transport 读 feature、回 ack，设备核对 ack 是否超出自己声明的集合，然后 activate 把队列所有权交给设备。未激活就敲门，设备拒绝且不消费 avail——今天的代码第一幕就是这个。",
+            "运行期（virtio-queue + vm-memory）：驱动把链头下标放进 avail 环敲门；设备沿 desc 链走，每段的 GPA 都经 GuestMemory 翻译到 region，空洞或跨界整笔拒绝；响应写进带 WRITE 的段，最后 used 环回填链头下标与实际写入字节数。",
+            "暂停期（snapshot）：Pause 把 vCPU 与设备停在一致点，状态文件记小而带版本的结构，内存文件记大而稀疏的 guest 内存，脏页位图让增量只写改动页。恢复时 mmap 按需缺页，所以延迟与 RAM 大小基本无关，代价是首次访问的缺页抖动。"
+          ]
+        },
+        {
+          "kind": "paragraph",
+          "text": "把五模块按时间排开会发现一条共同纪律：不可信输入与特权动作都被关在小边界里。guest 给的 GPA、desc 链、feature ack 全是不可信输入，进安全抽象前先校验，失败走错误通道不 panic；root 特权只在 jailer 的短命进程里存在，exec 后连进程映像都换掉。和 C 对照：C 的 VMM 也做这些校验，但靠约定与 code review；Rust 版把 GuestAddress 做成 newtype、把设备状态做成枚举、把队列下标与宿主指针分开，让一部分错误在类型层就写不出来，剩下的在校验期整笔裁决。"
+        },
+        {
+          "kind": "heading",
+          "text": "3. 读源码方法的复盘"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "先找入口再读实现：jailer 的 main、VirtioDevice 的 activate、snapshot 的 Pause 入口——入口决定了谁在什么状态下调用，脱离入口读函数体只会读到零件。",
+            "核心结构只抓三五个：region 列表、desc/avail/used、状态枚举、脏页位图。结构之间的所有权方向（谁生产、谁消费、谁能写）比字段清单重要。",
+            "错误通道是设计意图的暴露面：返回 Err 还是 panic、整笔拒绝还是部分完成、版本对不上是拒绝还是猜测——这三处最能看出作者把什么当安全边界。",
+            "仿写只保留契约：砍掉的每一件（屏障、通知、packed ring、eventfd）都要能说清它解决什么问题。说不清，说明那部分还没读懂，下周补。"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "常见误解：复盘等于把五天内容再读一遍。不是——复盘是闭卷输出：不看笔记讲出每模块的入口、核心结构、错误处理，讲不出的地方才是真没懂，回去只补那一处。读十遍不如讲一遍卡住。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：一周串联——翻译、队列与激活状态"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面把第 57、58、61、62 天的零件装进同一个程序：两块 region 中间留空洞，设备先处于协商态；未激活敲门被拒且不消费 avail，激活后正常链跨 region 读请求写响应，指向空洞的坏链在翻译期整笔拒绝、不写 used。运行方法：cargo new 一个工程，把代码放进 src/main.rs，cargo run。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "一周串联：GPA 翻译 + 描述符链 + 设备激活状态（已 cargo run + clippy -D warnings 验证）",
+          "code": "// 第 9 周串联：GPA 翻译 + 描述符链 + 设备激活状态，一次请求走完全程\nconst F_NEXT: u16 = 1;\nconst F_WRITE: u16 = 2;\n\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct GuestAddress(u64); // newtype：GPA 不是宿主指针，也不是裸 u64\n\nstruct Region {\n    base: GuestAddress,\n    mem: Vec<u8>, // mmap 后端的极简替身\n}\n\nstruct GuestMemory {\n    regions: Vec<Region>,\n}\n\nimpl GuestMemory {\n    // 整笔校验：[addr, addr+len) 必须完整落在单个 region 内，空洞与跨界都拒绝\n    fn slice(&self, addr: GuestAddress, len: usize) -> Result<&[u8], String> {\n        let end = addr.0.checked_add(len as u64).ok_or(\"地址溢出\")?;\n        for r in &self.regions {\n            let r_end = r.base.0 + r.mem.len() as u64;\n            if addr.0 >= r.base.0 && end <= r_end {\n                let s = (addr.0 - r.base.0) as usize;\n                return Ok(&r.mem[s..s + len]);\n            }\n        }\n        Err(format!(\"GPA {:#x} len {len} 落在空洞或跨界\", addr.0))\n    }\n    fn slice_mut(&mut self, addr: GuestAddress, len: usize) -> Result<&mut [u8], String> {\n        let end = addr.0.checked_add(len as u64).ok_or(\"地址溢出\")?;\n        for r in &mut self.regions {\n            let r_end = r.base.0 + r.mem.len() as u64;\n            if addr.0 >= r.base.0 && end <= r_end {\n                let s = (addr.0 - r.base.0) as usize;\n                return Ok(&mut r.mem[s..s + len]);\n            }\n        }\n        Err(format!(\"GPA {:#x} len {len} 落在空洞或跨界\", addr.0))\n    }\n}\n\n#[derive(Clone, Copy)]\nstruct Desc { addr: GuestAddress, len: u32, flags: u16, next: u16 }\n\n#[derive(PartialEq, Eq, Debug)]\nenum DevState { Negotiating, Active } // 先协商 feature，再 activate，顺序不可换\n\nstruct Device {\n    state: DevState,\n    desc: Vec<Desc>,\n    avail: Vec<u16>,\n    used: Vec<(u16, u32)>, // (链头下标, 实际写入字节数)\n}\n\nimpl Device {\n    fn activate(&mut self) { self.state = DevState::Active; }\n\n    fn process_one(&mut self, mem: &mut GuestMemory) -> Result<(), String> {\n        if self.state != DevState::Active {\n            return Err(\"队列未激活就收到请求：协商未完成\".into());\n        }\n        let head = *self.avail.first().ok_or(\"avail 为空\")?;\n        // 沿链收集，步数以 desc 表长为上界防环（guest 输入不可信）\n        let mut chain = Vec::new();\n        let mut idx = head;\n        loop {\n            if chain.len() >= self.desc.len() {\n                return Err(format!(\"描述符链成环或过长，head={head}\"));\n            }\n            let d = *self.desc.get(idx as usize).ok_or(\"描述符下标越界\")?;\n            chain.push(d);\n            if d.flags & F_NEXT == 0 { break; }\n            idx = d.next;\n        }\n        self.avail.remove(0);\n        // 读只读段（请求），每段都经 GPA 翻译，空洞整笔拒绝\n        let mut req = Vec::new();\n        for d in &chain {\n            if d.flags & F_WRITE == 0 {\n                req.extend_from_slice(mem.slice(d.addr, d.len as usize)?);\n            }\n        }\n        let resp = format!(\"OK:{}\", String::from_utf8_lossy(&req));\n        let out = chain.iter().find(|d| d.flags & F_WRITE != 0)\n            .ok_or(\"链上没有可写段\")?;\n        if resp.len() > out.len as usize {\n            return Err(\"响应超过可写段容量\".into());\n        }\n        mem.slice_mut(out.addr, resp.len())?.copy_from_slice(resp.as_bytes());\n        self.used.push((head, resp.len() as u32)); // len 是实际写入，不是容量\n        Ok(())\n    }\n}\n\nfn main() {\n    // guest 内存两块 region，中间 0x1000..0x2000 是空洞\n    let mut mem = GuestMemory { regions: vec![\n        Region { base: GuestAddress(0), mem: vec![0u8; 0x1000] },\n        Region { base: GuestAddress(0x2000), mem: vec![0u8; 0x1000] },\n    ]};\n    mem.slice_mut(GuestAddress(0x100), 4).unwrap().copy_from_slice(b\"ping\");\n\n    let mut dev = Device {\n        state: DevState::Negotiating,\n        desc: vec![\n            Desc { addr: GuestAddress(0x100), len: 4, flags: F_NEXT, next: 1 },\n            Desc { addr: GuestAddress(0x2100), len: 64, flags: F_WRITE, next: 0 },\n            // 坏链：请求段指向空洞 0x1800\n            Desc { addr: GuestAddress(0x1800), len: 4, flags: F_NEXT, next: 3 },\n            Desc { addr: GuestAddress(0x2200), len: 64, flags: F_WRITE, next: 0 },\n        ],\n        avail: vec![0, 2],\n        used: Vec::new(),\n    };\n\n    // 1) 未激活先敲门：被拒，avail 不消费\n    println!(\"未激活: {}\", dev.process_one(&mut mem).unwrap_err());\n    dev.activate();\n    // 2) 正常链：跨 region 读请求、写响应（请求在 region0，响应在 region1）\n    dev.process_one(&mut mem).expect(\"正常链应成功\");\n    let (id, len) = dev.used[0];\n    let resp = String::from_utf8_lossy(mem.slice(GuestAddress(0x2100), len as usize).unwrap()).into_owned();\n    println!(\"used: id={id} len={len} 响应={resp}\");\n    // 3) 指向空洞的坏链：翻译期整笔拒绝，不写 used\n    println!(\"空洞链: {}\", dev.process_one(&mut mem).unwrap_err());\n    println!(\"used 共 {} 条，avail 剩余 {} 条\", dev.used.len(), dev.avail.len());\n}"
+        },
+        {
+          "kind": "callout",
+          "text": "预期输出：\n未激活: 队列未激活就收到请求：协商未完成\nused: id=0 len=7 响应=OK:ping\n空洞链: GPA 0x1800 len 4 落在空洞或跨界\nused 共 1 条，avail 剩余 0 条"
+        },
+        {
+          "kind": "paragraph",
+          "text": "注意三种失败的消费语义不同：未激活时 avail 不消费，因为请求本身合法、只是时机不对，激活后还能处理；空洞链的 avail 被消费但不写 used，因为链本身非法，留着只会反复撞同一堵墙，真实设备此时通常复位队列或上报错误。读源码时专门盯这种细节：失败时状态推进到哪一步，是设计者对可恢复与不可恢复的划分。"
+        },
+        {
+          "kind": "heading",
+          "text": "跟练任务"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "闭卷口头验收（可录音或写笔记）：五模块各用三句话讲清入口、核心结构、错误处理；卡住的模块记下来，只回翻那一天对应小节再讲一遍。",
+            "给示例加 feature 协商：Device 增加 features 字段与 ack 方法，ack 含未声明位时返回 Err 且状态停留在 Negotiating；写两个用例验证合法 ack 能激活、非法 ack 被拒。",
+            "画一张本周调用链图：从 jailer exec、feature 协商、activate、avail 敲门、GPA 翻译、used 回填到 snapshot Pause，按时间顺序排开并标注每步的不可信输入。"
+          ],
+          "verification": "口头验收五模块三问无卡顿或卡点已补齐；cargo run 输出含未激活、OK:ping、空洞拦截三行且新增协商用例通过；cargo clippy -- -D warnings 零警告；调用链图五模块齐全。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "一次 virtio 请求从启动到完成，五模块按什么顺序参与？每步的不可信输入是什么？",
+          "a": "jailer 先建隔离环境并降权 exec（不可信的是启动参数，如 --id 与 uid）；vm-virtio 协商 feature 并 activate（不可信的是驱动 ack 的 feature 位）；运行期 virtio-queue 传链头下标、vm-memory 翻译每段 GPA（不可信的是 desc 链与 GPA）；snapshot 在 Pause 后落盘（不可信的是恢复时读入的状态文件版本）。"
+        },
+        {
+          "q": "为什么未激活时拒绝请求不消费 avail，空洞链却消费 avail 不写 used？",
+          "a": "未激活是时机问题，请求本身合法，激活后仍可处理，消费掉等于丢请求；空洞链是内容非法，重试必然再失败，留着会堵住队列，所以消费并走错误通道，真实设备通常复位队列或上报。"
+        },
+        {
+          "q": "jailer 的降权与 snapshot 的 Pause 有什么共同点？",
+          "a": "都是单向门式的状态切面：降权后特权动作再也做不了，所以特权动作必须排在前面；Pause 后 guest 状态静止，快照才是一致切面。两者都靠顺序纪律保证正确性，顺序错了不是报错而是静默地错。"
+        },
+        {
+          "q": "GuestAddress newtype、设备状态枚举、desc 下标而非指针，这三处类型设计各挡住哪类错误？",
+          "a": "newtype 挡 GPA 与宿主指针、裸整数混用；状态枚举挡未协商就处理请求这类时序错误；下标加边界检查挡 guest 构造野指针，链遍历有上界防环。共同点是把 C 里靠约定维持的不变量搬进类型与校验期。"
+        },
+        {
+          "q": "下周继续读源码前，本周哪三件被仿写砍掉的机制最该补？各解决什么问题？",
+          "a": "内存屏障保证 guest 与设备看到的环下标顺序一致；eventfd/ioeventfd 通知避免轮询敲门；间接描述符让一条链引用整表描述符、突破队列尺寸。另可补 packed ring 与脏页位图的 KVM 接口细节。"
+        }
+      ],
+      "checklist": [
+        "能闭卷讲清五模块各自的入口、核心结构与错误处理",
+        "能沿一次请求按顺序串起 jailer、协商激活、队列、GPA 翻译与快照",
+        "示例 cargo run 三种结局与预期一致，clippy 零警告",
+        "跟练的 feature 协商校验完成，非法 ack 被拒有运行证据",
+        "调用链图画完且每步标注了不可信输入"
+      ]
     }
   ]
 }
