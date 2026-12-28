@@ -11879,6 +11879,150 @@
         "跟练的 feature 协商校验完成，非法 ack 被拒有运行证据",
         "调用链图画完且每步标注了不可信输入"
       ]
+    },
+    {
+      "dayNumber": 64,
+      "weekNumber": 10,
+      "title": "读源码：EventManager 与 epoll——VMM 的事件循环心脏",
+      "lessonDate": "2026-12-28",
+      "goal": "讲清 VMM 为什么不用 async 也不用一设备一线程，而是单线程 epoll 事件循环加 trait 对象分发",
+      "summary": "EventManager 把每个 fd 编号成 token，epoll_wait 返回就绪列表后按 token 找到订阅者调用 process；注销必须延迟，迟到事件必须能被安全丢弃",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "核心讲解",
+              "minutes": "20 分钟",
+              "detail": "读第 1、2 节：epoll 三件套、token 分发、为什么 VMM 选单线程事件循环"
+            },
+            {
+              "label": "借用难题",
+              "minutes": "10 分钟",
+              "detail": "读第 3 节：回调里注册/注销自己为什么被借用检查器拦下，真实项目怎么绕"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "20 分钟",
+              "detail": "cargo run 跑通极简 EventManager，观察注册、kick、注销、迟到事件四种结局"
+            },
+            {
+              "label": "跟练与自测",
+              "minutes": "10 分钟",
+              "detail": "做跟练的定时器订阅者，再闭卷答自测题后展开核对"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 先把问题摆正：VMM 在等什么"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 9 周你读的零件——virtio 队列、vm-virtio 设备、snapshot——都不是自己醒来的。guest 敲 kick eventfd、tap 设备有包进来、API 通道收到 Pause、定时器到期、vCPU 线程发来退出信号：VMM 主线程的日常就是等这几十个 fd 里有谁就绪，然后处理它。这正是 C 里 epoll 的老本行：epoll_create1 建实例，epoll_ctl 把 fd 加进去并在 data.u64 里塞一个你自己的编号，epoll_wait 睡到有 fd 就绪，返回一批「编号加事件掩码」。rust-vmm 的 event-manager crate 就是把这套东西包成 Rust 形态，Firecracker 和 Cloud Hypervisor 的主事件循环都建在它（或同类封装）之上。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "注册期：每个事件源（kick eventfd、tap、API socket、timerfd）被 epoll_ctl ADD 进去，data.u64 填一个 token——token 就是你给 fd 起的内部编号，内核原样带回",
+            "等待期：主线程阻塞在 epoll_wait，零 CPU 占用；guest 敲 eventfd 只是往计数器加一，内核把对应 token 放进就绪列表",
+            "分发期：遍历就绪列表，按 token 查到订阅者对象，调用它的处理函数；处理函数自己负责读 fd 清状态（eventfd 读走计数、socket 读走数据），否则水平触发下会立刻再次就绪、空转烧 CPU",
+            "注销期：设备拔除、VM 关闭时 epoll_ctl DEL 并移除订阅者；但就绪列表里可能还躺着它的旧事件，分发时查不到 token 必须安静丢弃，不能 panic"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 为什么不用你第 5、6 周学的 async，也不用一设备一线程"
+        },
+        {
+          "kind": "paragraph",
+          "text": "你刚学完 Tokio，很自然会问：为什么 VMM 不用 async？三个原因。第一，事件源不全是 I/O：kick eventfd、ioeventfd、irqfd 这些是 KVM 的机制，语义是「计数加通知」，硬套 Future 的 poll 模型别扭。第二，延迟与确定性：设备处理路径上不希望有任务调度、waker 唤醒、跨线程迁移这些变量，单线程循环里每个事件的处理顺序完全可预测，出了问题能复现。第三，状态共享：所有设备状态都在同一线程，天然不需要 Arc<Mutex<T>>，借用检查器直接帮你证明无数据竞争——这正是第 17 天那套共享所有权 machinery 在这里被刻意避开的原因。一设备一线程则相反：线程数随设备涨，设备间交互全要加锁，virtio 队列这种高频路径会被锁竞争拖垮。单线程 epoll 是「事件源多、单次处理短、状态需共享」这个形状的最优解，你在 C 里写过的 reactor 模式，Rust 版只是把回调换成了 trait 对象。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "C 对照：data.ptr 存回调结构体指针、函数指针加 void* 上下文，类型全靠程序员自觉；Rust 版 token 是整数、订阅者是 Box<dyn Subscriber>，分发时按 token 查 HashMap，不存在野指针回调",
+            "trait 对象在这里是正当用途：订阅者类型各异（队列、API、定时器），数量运行时才定，dyn 分发的虚调用开销相对于一次 epoll_wait 和队列处理可以忽略——这和第 11 天「泛型优先、dyn 用于异构集合」的结论一致",
+            "水平触发 vs 边缘触发：VMM 普遍用水平触发（默认），处理函数没读干净下轮还会再来，容错好；边缘触发要求一次读到 EAGAIN，漏读就永久睡死，设备代码里不值得冒这个险"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 借用检查器在这里出的难题：回调里动注册表"
+        },
+        {
+          "kind": "paragraph",
+          "text": "真实项目里最常见的别扭：订阅者在 process 里想注销自己，或者新设备激活时想注册新 fd。但分发时 EventManager 持有 &mut self，订阅者又是它 HashMap 里的值，process 拿到的是 &mut 订阅者——这时再回头调 mgr.register 就是同时持有两份可变借用，编译器直接拒绝。报错读法：cannot borrow mgr as mutable more than once，根源不是你写错了某一行，而是「遍历注册表时修改注册表」这个形状本身。C 里这对应遍历链表时删节点，要靠约定和小心；Rust 把约定变成了结构：process 只返回意图（我要注销、我要注册什么），分发循环在本轮结束后统一执行。今天的示例用返回 bool 表示注销、to_remove 先记账后删除，就是这个模式的最小版。Firecracker 的做法同理：事件处理中产生的新注册请求被排进队列，循环每轮末尾统一应用。记住这个形状，毕业项目写沙箱运行器时，子进程退出回调里清理资源会遇到一模一样的问题。"
+        },
+        {
+          "kind": "callout",
+          "text": "常见误解：epoll_wait 返回就绪等于数据已经处理。不是——它只告诉你「可以读了」，读 eventfd 清计数、遍历 avail 环、回填 used 环、写 call eventfd 通知 guest，这串动作全在订阅者的 process 里。漏读 eventfd 的后果是水平触发下每轮都就绪，主线程 100% CPU 空转，这是 VMM 新手最经典的性能事故。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：极简 EventManager——token 分发与延迟注销"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面用纯标准库模拟 epoll 的分发半边：register 对应 epoll_ctl ADD 并分配 token，dispatch 的入参对应 epoll_wait 返回的就绪列表。两个订阅者分别是 virtio 队列的 kick 处理和 API 通道；API 收到 Shutdown 后请求注销自己，第三轮故意投递一个已注销 token 的迟到事件，看它被安全丢弃。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "极简 EventManager：token 分发、延迟注销、迟到事件丢弃（已 cargo run + clippy -D warnings 验证）",
+          "code": "use std::collections::HashMap;\n\n// 事件种类：对应 epoll 的 EPOLLIN / EPOLLOUT / EPOLLERR\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum EventKind {\n    Readable,\n    Writable,\n    Error,\n}\n\n// 订阅者契约：真实 VMM 里每个设备/通道实现这个 trait\ntrait Subscriber {\n    fn name(&self) -> &str;\n    // 返回 true 表示想注销自己（延迟注销，见 EventManager::dispatch）\n    fn process(&mut self, kind: EventKind) -> bool;\n}\n\n// 模拟 virtio 队列的 kick eventfd：guest 写它，VMM 被唤醒处理队列\nstruct QueueKick {\n    name: String,\n    kicks: u32,\n}\nimpl Subscriber for QueueKick {\n    fn name(&self) -> &str { &self.name }\n    fn process(&mut self, kind: EventKind) -> bool {\n        match kind {\n            EventKind::Readable => {\n                self.kicks += 1;\n                println!(\"[{0}] kick #{1}：读 eventfd 清计数，遍历 avail 环\", self.name, self.kicks);\n            }\n            EventKind::Writable => println!(\"[{0}] tap 可写，继续发包\", self.name),\n            EventKind::Error => println!(\"[{0}] fd 出错，记录并等待注销\", self.name),\n        }\n        false\n    }\n}\n\n// 模拟 API 通道：收到 Shutdown 后请求注销\nstruct ApiChannel {\n    pending: Vec<&'static str>,\n}\nimpl Subscriber for ApiChannel {\n    fn name(&self) -> &str { \"api\" }\n    fn process(&mut self, _kind: EventKind) -> bool {\n        match self.pending.pop() {\n            Some(cmd) => {\n                println!(\"[api] 收到命令 {cmd}\");\n                cmd == \"Shutdown\" // Shutdown 后注销自己\n            }\n            None => false,\n        }\n    }\n}\n\n// 极简 EventManager：token -> 订阅者，模拟 epoll 的 data.u64 分发\nstruct EventManager {\n    subs: HashMap<u64, Box<dyn Subscriber>>,\n    next_token: u64,\n}\nimpl EventManager {\n    fn new() -> Self {\n        Self { subs: HashMap::new(), next_token: 1 }\n    }\n    // 对应 epoll_ctl(ADD)：分配 token，真实实现同时把 fd 注册进 epoll\n    fn register(&mut self, sub: Box<dyn Subscriber>) -> u64 {\n        let token = self.next_token;\n        self.next_token += 1;\n        println!(\"注册 {0} -> token {token}\", sub.name());\n        self.subs.insert(token, sub);\n        token\n    }\n    // 对应一轮 epoll_wait 返回的就绪列表：逐个按 token 分发\n    fn dispatch(&mut self, ready: &[(u64, EventKind)]) {\n        let mut to_remove = Vec::new();\n        for &(token, kind) in ready {\n            match self.subs.get_mut(&token) {\n                Some(sub) => {\n                    if sub.process(kind) {\n                        to_remove.push(token); // 不能边遍历边删，先记账\n                    }\n                }\n                None => println!(\"token {token} 已注销，丢弃迟到事件 {kind:?}\"),\n            }\n        }\n        for token in to_remove {\n            if let Some(sub) = self.subs.remove(&token) {\n                println!(\"注销 {0}（token {token}）\", sub.name());\n            }\n        }\n    }\n}\n\nfn main() {\n    let mut mgr = EventManager::new();\n    let kick = mgr.register(Box::new(QueueKick { name: \"virtio-net rx\".into(), kicks: 0 }));\n    let api = mgr.register(Box::new(ApiChannel { pending: vec![\"Shutdown\", \"Pause\"] }));\n\n    // 第一轮 epoll_wait：队列被 kick，API 有命令\n    mgr.dispatch(&[(kick, EventKind::Readable), (api, EventKind::Readable)]);\n    // 第二轮：又一次 kick，API 收到 Shutdown 并注销\n    mgr.dispatch(&[(kick, EventKind::Readable), (api, EventKind::Readable)]);\n    // 第三轮：api 已注销，迟到事件被安全丢弃；队列照常工作\n    mgr.dispatch(&[(api, EventKind::Readable), (kick, EventKind::Writable), (kick, EventKind::Error)]);\n    println!(\"剩余订阅者：{0}\", mgr.subs.len());\n}"
+        },
+        {
+          "kind": "callout",
+          "text": "预期输出：\n注册 virtio-net rx -> token 1\n注册 api -> token 2\n[virtio-net rx] kick #1：读 eventfd 清计数，遍历 avail 环\n[api] 收到命令 Pause\n[virtio-net rx] kick #2：读 eventfd 清计数，遍历 avail 环\n[api] 收到命令 Shutdown\n注销 api（token 2）\ntoken 2 已注销，丢弃迟到事件 Readable\n[virtio-net rx] tap 可写，继续发包\n[virtio-net rx] fd 出错，记录并等待注销\n剩余订阅者：1\n运行方法：cargo new day64 后把代码放进 src/main.rs，cargo run；再跑 cargo clippy -- -D warnings 应零警告。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "对照真实源码读这份示例时注意三处简化：真实 register 还要把 fd 真正 epoll_ctl 进内核并记录事件掩码；真实 dispatch 的就绪列表来自 epoll_wait 而非手写；真实 Subscriber 的 process 签名还会带事件掩码并返回 Result，错误要上报给主循环决定是记日志还是退出 VM。骨架——token 编号、HashMap 查表、延迟注销、迟到丢弃——和真代码一致。"
+        },
+        {
+          "kind": "heading",
+          "text": "跟练任务"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "给示例加第三个订阅者 Timer：内部计数 remaining 从 3 开始，每收到一次 Readable 减一并打印，减到 0 时返回 true 注销自己；注册它并在 dispatch 里连续投递 4 次它的 token，验证第 4 次走迟到丢弃分支",
+            "把 ApiChannel 改成收到 Shutdown 时还想注册一个新订阅者：先故意在 process 里尝试持有 mgr 引用调 register，读一遍借用检查器的报错并把报错原文记进笔记；然后改成 process 返回一个意图枚举（None / Unregister / Register(Box<dyn Subscriber>)），由 dispatch 在本轮结束后统一执行",
+            "在笔记里用三句话写清：为什么 VMM 主循环不用 Tokio、不用一设备一线程；token 在 epoll 里对应哪个字段；漏读 eventfd 会发生什么"
+          ],
+          "verification": "cargo run 输出含 Timer 倒数到 0、注销、迟到丢弃三行且剩余订阅者计数正确；意图枚举版能编译且 clippy -D warnings 零警告；笔记里有借用报错原文与三句话总结"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "epoll 的 data.u64 在 EventManager 里对应什么？为什么不用 data.ptr 直接存订阅者指针？",
+          "a": "对应 token——注册时分配的整数编号，epoll_wait 原样带回，分发时按 token 查 HashMap 找到订阅者。用整数查表而非裸指针，是因为订阅者可能已被注销而就绪列表里还留着旧事件：查不到就丢弃，安全；裸指针则会解引用已释放内存，正是 C 版 reactor 的经典 use-after-free。"
+        },
+        {
+          "q": "VMM 主循环为什么选单线程 epoll，而不是 Tokio async 或一设备一线程？",
+          "a": "事件源含 eventfd/ioeventfd 等 KVM 机制不适合 Future 模型；单线程处理顺序确定、延迟可预测；所有设备状态同线程共享，免 Arc<Mutex<T>> 且借用检查器证明无竞争。一设备一线程则线程数随设备涨、共享状态全要加锁，高频队列路径被锁竞争拖垮。"
+        },
+        {
+          "q": "订阅者在 process 里想注销自己或注册新 fd，为什么不能直接调 mgr 的方法？真实项目怎么解？",
+          "a": "分发时 mgr 持有 &mut self、订阅者是其 HashMap 的值，process 里再借 mgr 就是双重可变借用，编译器拒绝。解法是意图模式：process 只返回注销/注册意图，分发循环在本轮遍历结束后统一执行，示例的 to_remove 记账就是最小版。"
+        },
+        {
+          "q": "水平触发下，kick 处理函数漏读 eventfd 会发生什么？为什么 VMM 普遍不用边缘触发？",
+          "a": "eventfd 计数没清，fd 持续就绪，epoll_wait 每轮立刻返回，主线程空转烧满一个核。边缘触发只通知一次，要求处理函数一次读到 EAGAIN，漏读就再也醒不来；设备代码宁可水平触发多醒几次，也不要漏事件睡死。"
+        },
+        {
+          "q": "Box<dyn Subscriber> 在这里为什么是正当的 dyn 用途，而不是该用泛型？",
+          "a": "订阅者类型异构（队列、API、定时器各一种结构体）且数量运行时才定，一个 HashMap 要装所有类型，泛型做不到；虚调用开销相对 epoll_wait 与队列处理可忽略。泛型适用于类型在编译期已知的同构场景。"
+        }
+      ],
+      "checklist": [
+        "能讲清 epoll 三件套与 EventManager 的对应：register=ADD 加 token、dispatch 入参=epoll_wait 就绪列表、注销=DEL 加删表",
+        "能说清不用 async、不用一设备一线程的三个理由",
+        "示例 cargo run 输出与预期一致，clippy -D warnings 零警告",
+        "跟练 Timer 订阅者完成，迟到事件丢弃有运行证据",
+        "笔记里有回调注册的借用报错原文和意图模式解法"
+      ]
     }
   ]
 }
