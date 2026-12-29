@@ -12023,6 +12023,150 @@
         "跟练 Timer 订阅者完成，迟到事件丢弃有运行证据",
         "笔记里有回调注册的借用报错原文和意图模式解法"
       ]
+    },
+    {
+      "dayNumber": 65,
+      "weekNumber": 10,
+      "title": "读源码：RateLimiter 与 token bucket——给沙箱设备装上流量阀门",
+      "lessonDate": "2026-12-29",
+      "goal": "讲清 token bucket 如何用桶深管突发、回填速率管长期平均，并仿写带宽加 IOPS 双桶限速器",
+      "summary": "限速器是两个 token bucket：先检查双桶都够再一起扣，不够就停下队列处理并用 timerfd 等回填；时间注入让限速逻辑可确定性测试",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "核心讲解",
+              "minutes": "20 分钟",
+              "detail": "读第 1、2 节：为什么设备要限速、token bucket 的桶深与回填、双桶原子扣账"
+            },
+            {
+              "label": "数值陷阱",
+              "minutes": "10 分钟",
+              "detail": "读第 3 节：整数除法丢信用、乘法溢出、大请求饿死、单调时钟"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "20 分钟",
+              "detail": "cargo run 跑通双桶限速器，对照输出逐行验算每一步的账"
+            },
+            {
+              "label": "跟练与自测",
+              "minutes": "10 分钟",
+              "detail": "做跟练的超大请求透支版，再闭卷答自测题后展开核对"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 先把问题摆正：cgroup 管了 CPU 和内存，设备流量谁管"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 8 周你用 cgroup v2 给沙箱卡了 CPU 与内存，但一个 guest 仍然可以把 virtio-blk 的队列塞满、把宿主机磁盘带宽吃光，或者用海量小包把 tap 网卡打成中断风暴——邻居沙箱的延迟随之爆炸，这就是 noisy neighbor 问题。VMM 层的解法是在设备处理路径上装一个 RateLimiter：处理一条 virtio 描述符链之前，先问限速器这笔账能不能扣，扣不动就停下这一条队列的处理，挂一个 timerfd 等回填，到期后由昨天学的 EventManager 唤醒再继续。Firecracker 的 block 与 net 设备都挂了这种限速器，配置面就是你可能见过的 bandwidth 与 ops 两组参数，每组一个 size 和 refill_time。注意它和 cgroup io.max 的分工：cgroup 卡的是宿主机块层看到的真实 I/O，RateLimiter 卡的是 guest 眼里设备的服务速率，后者还能卡网络包速率、能在 snapshot 恢复后保持语义一致，所以两层并不重复。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "卡两个维度：带宽桶按字节扣（防大流量），IOPS 桶按次数扣（防海量小请求把处理线程烧满）；只卡带宽挡不住 4K 小包风暴，只卡次数挡不住大块顺序写",
+            "扣账点在处理之前：先 consume 再搬数据，扣不动就不碰描述符链，链留在 avail 环里等下次——这天然形成背压，guest 看到的只是设备变慢，不是丢请求",
+            "等待靠 timerfd 不靠 sleep：限速器算出还要等多久，设备把 timerfd 注册进 EventManager，主线程继续处理其他设备；睡在设备处理函数里会把整个事件循环堵死，回到第 64 天的教训",
+            "限速器归设备独占：它只被事件循环单线程访问，&mut self 就够了，不需要 Arc<Mutex<T>>；这正是单线程事件循环的红利"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. token bucket：一个桶同时管突发和长期平均"
+        },
+        {
+          "kind": "paragraph",
+          "text": "token bucket 的模型一句话：桶里有 budget 个 token，以固定速率回填，桶满为止；每笔请求按大小扣 token，扣不动就等。它用两个参数同时表达两件事——capacity（桶深）决定允许的突发量，capacity 除以 refill_period 决定长期平均速率。闲置攒下的 token 最多一桶，所以突发上限就是桶深，闲置再久也不能攒出十倍爆发，这正是它比固定窗口计数器（每秒清零重来）更平滑的原因：窗口计数器在窗口交界处允许两倍突发，token bucket 不会。回填是惰性的：没有后台线程往桶里加 token，而是每次 consume 时按距上次回填流逝的时间现算该加多少——add 等于 elapsed 乘 capacity 除 refill_period，封顶到桶深。这和你在 C 里写过的 leaky bucket 完全同构，Rust 版的差别只在类型：budget 是 u64，扣账前先比较再减，减法永远不会下溢成天文数字；C 里一个疏忽的 unsigned 减法就是限速器瞬间失效且无声无息。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "双桶必须原子扣账：先 replenish 并检查两个桶都够，再一起减；若先扣字节再发现 ops 不够又返回失败，字节就被白扣了，限速会越卡越紧——今天的示例第二、三行输出就是在验这件事",
+            "wait_ms 取两桶较大值：还要等多久由更慢的那个桶决定；示例里双桶见底时要 1 字节 1 次操作，字节桶 1 毫秒就够，ops 桶要 100 毫秒，所以答案是 100——瓶颈在 IOPS 不在带宽",
+            "one-time burst：真实实现常允许启动时额外透支一笔一次性突发（比如开机读盘），用完不回填；它是独立字段，不进回填公式，读源码时别和 capacity 混为一谈"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 数值陷阱：限速器一半的 bug 在算术里"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第一个陷阱是整数除法丢信用。elapsed 很小时 add 算出来是 0，如果这时把 last_replenished 推进到现在，那一小段时间就被吞了；高频调用下每次都吞一点，实际速率会系统性低于配置值。示例的对策是 add 为 0 就不推进时间戳，非零时也只推进已兑换成 token 的那段时间，余数留给下次。第二个陷阱是乘法溢出：elapsed 乘 capacity，闲置一小时再乘上以字节计的桶深，u64 很容易爆；debug 构建会 panic，release 构建默认回绕成小数字，限速器突然放行或锁死。示例用 u128 做中间量，这是系统代码里处理乘除的常规手法。第三个陷阱是时钟：必须用单调时钟（CLOCK_MONOTONIC / Instant），墙钟被 NTP 拨快一小时等于白送一桶加溢出风险，拨慢则限速器假死。第四个也是最容易漏的设计问题：请求比桶深还大怎么办？一条 2MB 的描述符链碰上 1MB 桶深，budget 永远凑不够，队列永久饿死。真实实现的出路是允许透支记负账（budget 变负，后续回填先还债），或把大请求拆开分段扣；跟练就让你实现透支版。"
+        },
+        {
+          "kind": "callout",
+          "text": "常见误解：限速就是加个 sleep 把处理拖慢。不是——sleep 堵的是事件循环线程，所有设备一起陪绑；正确形态是扣不动就停队列、挂 timerfd、让出线程，回填到期再被 EventManager 唤醒。限速器只负责算账和报等待时间，从不自己等待。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 代码示例：双桶限速器与注入式时间"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面是纯标准库仿写：TokenBucket 实现惰性回填与等待时间计算，RateLimiter 把字节桶和 ops 桶绑成原子扣账。最值得学的是时间注入——所有方法都收 now_ms 参数而不是自己读 Instant，于是 main 里可以手写时间线快进到 t=10000，测试完全确定性，不用真睡十秒。真实源码里时间来自单调时钟，但把时钟挡在边界外、核心逻辑只吃时间戳，是这类状态机可测性的关键，和第 62 天仿写队列时把 guest 内存换成 Vec 是同一种切法。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "双桶 token bucket 限速器：原子扣账、惰性回填、等待时间取两桶较大值",
+          "code": "// Token bucket：capacity 是桶深（允许的突发量），\n// refill_period_ms 内回满一桶，决定长期平均速率。\n// 时间以 now_ms 参数注入（单调时钟的毫秒数），不直接读系统时钟，\n// 这样测试可以快进时间、完全确定性地复现。\nstruct TokenBucket {\n    capacity: u64,\n    refill_period_ms: u64,\n    budget: u64,\n    last_replenished_ms: u64,\n}\n\nimpl TokenBucket {\n    fn new(capacity: u64, refill_period_ms: u64, now_ms: u64) -> Self {\n        Self { capacity, refill_period_ms, budget: capacity, last_replenished_ms: now_ms }\n    }\n\n    fn replenish(&mut self, now_ms: u64) {\n        if now_ms <= self.last_replenished_ms || self.budget >= self.capacity {\n            if self.budget >= self.capacity {\n                self.last_replenished_ms = now_ms; // 满桶不攒时间信用\n            }\n            return;\n        }\n        let elapsed = now_ms - self.last_replenished_ms;\n        // u128 中间量防溢出：elapsed * capacity 在 u64 里很容易爆\n        let add = (elapsed as u128 * self.capacity as u128 / self.refill_period_ms as u128) as u64;\n        if add == 0 {\n            return; // 不推进 last_replenished，保住小数部分的时间信用\n        }\n        self.budget = self.capacity.min(self.budget + add);\n        if self.budget >= self.capacity {\n            self.last_replenished_ms = now_ms;\n        } else {\n            // 只推进已兑换成 token 的那段时间，余数留给下次\n            let spent_ms = (add as u128 * self.refill_period_ms as u128 / self.capacity as u128) as u64;\n            self.last_replenished_ms += spent_ms;\n        }\n    }\n\n\n    // 还差多少毫秒才能凑够 tokens（向上取整）；已够则为 0\n    fn wait_ms(&mut self, now_ms: u64, tokens: u64) -> u64 {\n        self.replenish(now_ms);\n        if self.budget >= tokens {\n            return 0;\n        }\n        let deficit = (tokens - self.budget) as u128;\n        ((deficit * self.refill_period_ms as u128).div_ceil(self.capacity as u128)) as u64\n    }\n}\n\n// 设备限速器 = 两个桶：带宽（字节/秒）与 IOPS（次/秒）同时卡。\n// 关键：先检查两个桶都够，再一起扣——只扣一个再失败就是漏账。\nstruct RateLimiter {\n    bytes: TokenBucket,\n    ops: TokenBucket,\n}\n\nimpl RateLimiter {\n    fn try_consume(&mut self, now_ms: u64, bytes: u64, ops: u64) -> bool {\n        self.bytes.replenish(now_ms);\n        self.ops.replenish(now_ms);\n        if self.bytes.budget >= bytes && self.ops.budget >= ops {\n            self.bytes.budget -= bytes;\n            self.ops.budget -= ops;\n            true\n        } else {\n            false\n        }\n    }\n\n    fn wait_ms(&mut self, now_ms: u64, bytes: u64, ops: u64) -> u64 {\n        self.bytes.wait_ms(now_ms, bytes).max(self.ops.wait_ms(now_ms, ops))\n    }\n}\n\nfn main() {\n    // 带宽桶 1000 字节/秒，IOPS 桶 10 次/秒，t=0 时双桶全满\n    let mut rl = RateLimiter {\n        bytes: TokenBucket::new(1000, 1000, 0),\n        ops: TokenBucket::new(10, 1000, 0),\n    };\n\n    // t=0：突发吃掉 600 字节、6 次操作，放行\n    println!(\"t=0    consume 600B/6ops -> {}\", rl.try_consume(0, 600, 6));\n    // t=0：再来 600B，字节不够被拦；注意 ops 不能被白扣\n    println!(\"t=0    consume 600B/1ops -> {} (wait {} ms)\", rl.try_consume(0, 600, 1), rl.wait_ms(0, 600, 1));\n    // t=0：剩下的 400B/4ops 正好够，证明上一步 ops 没漏扣\n    println!(\"t=0    consume 400B/4ops -> {}\", rl.try_consume(0, 400, 4));\n    // t=0：双桶已空，1 字节也进不来\n    println!(\"t=0    consume 1B/1ops   -> {} (wait {} ms)\", rl.try_consume(0, 1, 1), rl.wait_ms(0, 1, 1));\n    // t=500：半秒回填一半（500B/5ops），整额放行\n    println!(\"t=500  consume 500B/5ops -> {}\", rl.try_consume(500, 500, 5));\n    // t=10000：闲置 9.5 秒也只回满一桶，不攒信用；1000B/10ops 放行后立刻见底\n    println!(\"t=10000 consume 1000B/10ops -> {}\", rl.try_consume(10_000, 1000, 10));\n    println!(\"t=10000 consume 1B/1ops  -> {}\", rl.try_consume(10_000, 1, 1));\n}"
+        },
+        {
+          "kind": "callout",
+          "text": "预期输出（已在本机 cargo run 实测，clippy -D warnings 零警告）：\nt=0    consume 600B/6ops -> true\nt=0    consume 600B/1ops -> false (wait 200 ms)\nt=0    consume 400B/4ops -> true\nt=0    consume 1B/1ops   -> false (wait 100 ms)\nt=500  consume 500B/5ops -> true\nt=10000 consume 1000B/10ops -> true\nt=10000 consume 1B/1ops  -> false"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo new day65 后把代码放进 src/main.rs，cargo run。逐行验算：第一行突发扣走六成；第二行字节差 200、回填速率每毫秒 1 字节，所以等 200 毫秒，且 ops 没被白扣，第三行剩下的 400B/4ops 正好整额放行就是证据；第四行双桶见底，等待时间被 ops 桶的 100 毫秒主导；第五行半秒回填半桶；最后两行证明闲置 9.5 秒也只回满一桶、不攒信用。对照真实源码时注意两处简化：真实限速器还持有 timerfd 并负责在扣不动时武装定时器、到期后通知设备恢复队列处理；真实配置允许只开一个桶（另一个为 None 直接放行）。算账骨架——惰性回填、封顶、双桶同扣——与真代码一致。"
+        },
+        {
+          "kind": "heading",
+          "text": "跟练任务"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "实现透支版：把 budget 改成 i64，新增 consume_allow_debt，允许请求大于桶深时直接放行并把 budget 扣成负数，后续回填先还债、还清前普通请求一律拒绝；构造一条 2500B 请求打在 1000B 桶深上，验证它被放行、紧接着的 1B 请求在 t=1000 被拒、t=2500 后恢复",
+            "写一个确定性测试函数（普通 fn 加 assert 即可，不必上 #[test]）：模拟每 100 毫秒来一笔 150B/1ops 的请求跑 20 轮，断言被拒的轮次恰好出现在你手算的位置，并把手算过程写进注释",
+            "在笔记里画一张调用链图：guest 敲 kick、EventManager 分发、设备取描述符链、RateLimiter 扣账成功则处理回填 used 环、扣账失败则武装 timerfd 停队列、timerfd 到期后恢复；标出每一步发生在哪个线程"
+          ],
+          "verification": "cargo run 输出含透支放行、还债期拒绝、还清恢复三行且时间点与手算一致；20 轮模拟的拒绝轮次与注释手算吻合；clippy -D warnings 零警告；调用链图能口头讲清扣账失败时描述符链停在哪里、谁负责唤醒"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "token bucket 的 capacity 和 refill_period 分别管什么？为什么它比固定窗口计数器平滑？",
+          "a": "capacity 是桶深，决定允许的突发量上限；capacity 除以 refill_period 决定长期平均速率。闲置攒下的 token 封顶一桶，突发最多桶深；固定窗口计数器在窗口交界处可放行两倍速率，token bucket 不会。"
+        },
+        {
+          "q": "双桶扣账为什么必须先检查再一起扣？先扣字节、ops 不够再失败会怎样？",
+          "a": "先扣的字节会被白扣，账面 budget 比真实消耗更低，限速越卡越紧且难以察觉。正确做法是两桶都 replenish 并确认足够后一起减，失败时两桶都不动。"
+        },
+        {
+          "q": "replenish 时 add 算出 0，为什么不能把 last_replenished 推进到现在？",
+          "a": "那一小段时间对应的小数 token 信用会被吞掉；高频调用下每次吞一点，实际速率系统性低于配置。add 为 0 应保留旧时间戳，非零时也只推进已兑换成 token 的部分。"
+        },
+        {
+          "q": "请求大小超过桶深时会发生什么？两种解法是什么？",
+          "a": "budget 永远凑不够，队列永久饿死。解法一是允许透支记负账、回填先还债；解法二是把大请求拆成多段分段扣账。"
+        },
+        {
+          "q": "限速器扣不动时，为什么不能在设备处理函数里 sleep 等回填？",
+          "a": "设备处理跑在单线程事件循环上，sleep 会堵死所有设备与 API 通道。正确形态是停下该队列、按 wait_ms 武装 timerfd 注册进 EventManager，到期再恢复处理。"
+        }
+      ],
+      "checklist": [
+        "能讲清带宽桶与 IOPS 桶各防什么、扣账点为什么在处理描述符链之前",
+        "能手算任意时刻的 budget 与 wait_ms，并指出瓶颈在哪个桶",
+        "能说清整数除法丢信用、乘法溢出、墙钟回拨三个数值陷阱及对策",
+        "示例 cargo run 输出与预期一致，跟练透支版通过且 clippy 零警告",
+        "能画出扣账失败时停队列、挂 timerfd、到期恢复的完整调用链"
+      ]
     }
   ]
 }
