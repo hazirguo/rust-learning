@@ -12167,6 +12167,155 @@
         "示例 cargo run 输出与预期一致，跟练透支版通过且 clippy 零警告",
         "能画出扣账失败时停队列、挂 timerfd、到期恢复的完整调用链"
       ]
+    },
+    {
+      "dayNumber": 66,
+      "weekNumber": 10,
+      "title": "读源码：Firecracker 启动链——build_microvm 把零件装成整机",
+      "lessonDate": "2026-12-30",
+      "goal": "能顺着 build_microvm 的装配顺序讲清一台 microVM 从配置到可启动的每一步、失败时谁回收资源、状态机如何约束 start/pause/resume",
+      "summary": "启动链六步有严格依赖顺序，失败清理靠 Drop 与 ? 代替 goto fail，半成品状态不外泄，运行状态用显式状态机约束非法转移",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "核心讲解",
+              "minutes": "20 分钟",
+              "detail": "读第 1、2 节：装配六步的依赖顺序、Drop 代替 goto fail、Arc<Mutex<Vmm>> 的由来"
+            },
+            {
+              "label": "读源码方法",
+              "minutes": "10 分钟",
+              "detail": "读第 3 节：顺着 BuildMicrovmError 的变体反推装配顺序，对照 boot 与 snapshot 两条路径"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "20 分钟",
+              "detail": "cargo run 跑通迷你 build_microvm，盯住失败那次的 drop 顺序逐行核对"
+            },
+            {
+              "label": "跟练与自测",
+              "minutes": "10 分钟",
+              "detail": "做跟练的逆序回收版，再闭卷答自测题后展开核对"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 零件都读过了，今天把它们装回整机"
+        },
+        {
+          "kind": "paragraph",
+          "text": "前九天你拆开看的全是零件：第 57 天的 guest 内存翻译、58 天的 virtio 队列、59 天 jailer 的降权、60 天 snapshot、61 天设备契约、64 天 EventManager、65 天 RateLimiter。今天看把零件装成整机的那条链：Firecracker 的 build_microvm。它不是 main 里的一段顺序脚本，而是被 API 驱动的——配置先通过多次 PUT 请求一项项累积进 VmmConfig，收到 InstanceStart 时才真正触发 build。还有一条平行的入口是 snapshot 恢复：前半段换成读快照文件、恢复内存与设备状态，后半段装配 vCPU 与事件循环和正常启动共用。读这条链时盯住一件事：每一步的先后都不是随意的，全是依赖关系逼出来的。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "第一步校验，且必须在任何副作用之前：vcpu 数、内存大小、内核路径这类检查失败时，进程状态应和没调用过一样干净；交叉校验（内存够不够同时放内核与 initrd、设备地址冲突）只能在 build 时做，单项校验在 PUT 配置时就已经做过一层",
+            "第二步开 /dev/kvm 建 VM fd：后面所有 ioctl 都挂在这个 fd 上，它是整台机器的根句柄；fd 用所有权类型包住，drop 即 close，不存在忘记关的路径",
+            "第三步 mmap guest 内存并注册 memory slot（第 57 天）：设备装配时要往 guest 内存里写东西、内核加载要把镜像拷进去，所以内存必须先于设备与内核就位",
+            "第四步装设备并注册 MMIO 地址（第 58、61、65 天）：串口、rtc 这类 legacy 设备先行，virtio 设备随后，每个设备同时把自己的 eventfd 注册进 EventManager（第 64 天），限速器作为设备字段一起出生",
+            "第五步装内核：linux-loader 把内核镜像拷进 guest 内存、写好 boot params 与 cmdline；这一步依赖内存已映射，也依赖设备地址已定（cmdline 里可能要写 console 设备）",
+            "第六步建 vCPU、配 regs/sregs、起 vCPU 线程：vCPU 线程一跑就会摸设备与内存，所以它必须最后；build 返回时机器处于 NotStarted，真正让 guest 跑起来是随后单独的 start 转移"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 失败清理：Drop 代替 goto fail，半成品不外泄"
+        },
+        {
+          "kind": "paragraph",
+          "text": "C 写这种六步装配，标准形态是 goto fail 加一串逆序清理标签，步数越多标签越容易漏。Rust 版靠两件事消掉它：一是每步的资源都装进有 Drop 的所有权类型（fd、mmap、设备），二是 ? 运算符在失败时直接 return，栈上已建好的资源按声明逆序自动 drop。于是 build_microvm 只有两个出口：Ok 一台完整机器，或 Err 一个 BuildMicrovmError，中间状态绝不泄漏给调用方——调用方永远不用处理「建了一半的 Vmm」。错误类型本身就是分层设计的：每个变体对应一步装配失败，底层错误用 #[from] 自动转换进来，API 层拿到后映射成 HTTP 错误码。你在 C 里靠 errno 加日志拼失败原因，这里类型直接把原因带出来了。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "字段声明顺序就是 drop 顺序：结构体字段按声明次序 drop，所以把 devices 写在 memory 前面，关机时先拆设备后 unmap 内存；顺序写反了，设备 drop 时可能摸到已 unmap 的内存——这是今天示例特意演示的点",
+            "Vec 里的元素按插入顺序 drop，不是逆序：示例输出里 serial、rtc、block、net 依次 detach；若真实场景要求严格逆序拆解（后装的先拆），得自己 pop 或 reverse，语言不替你做",
+            "为什么 Vmm 要包 Arc<Mutex<>>：API 线程处理 PUT/启动/暂停请求，VMM 侧线程跑事件循环，两边都要摸同一台机器；这类调用频率极低，粗粒度锁完全够用，不必上细粒度并发结构",
+            "设备为什么也是 Arc<Mutex<dyn ...>>：vCPU 线程处理 MMIO exit 时要摸设备（guest 写了 virtio 寄存器），EventManager 线程处理队列通知时也要摸，两个线程共享同一设备，锁就是这么来的；RateLimiter 躲在设备内部，跟着设备的锁走",
+            "状态机显式建模：NotStarted 到 Running 靠 start，Running 到 Paused 靠 pause（第 60 天 snapshot 的前置条件），Paused 回 Running 靠 resume；非法转移（如 Running 时 resume）返回错误而不是 panic，因为它来自外部 API 调用，是可预期输入不是程序 bug",
+            "权限收紧的时机：jailer 已在 exec 前降权（第 59 天），seccomp 过滤器要在 guest 真正跑起来、暴露面打开之前装上；原则是先把要用的 fd 与映射都建好，再关门——关早了自己也开不了文件，关晚了 guest 先跑了"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 读源码的方法：顺着错误类型反推装配顺序"
+        },
+        {
+          "kind": "paragraph",
+          "text": "以后读任何 VMM 的启动链，有个省力入口：先看它的 BuildError 枚举。每个变体基本对应一步装配，变体的排列往往就是执行顺序的影子，比从头读几百行函数体快得多。然后对照两条入口——正常 boot 与 snapshot 恢复——看它们在哪一步汇合：汇合点之前是各自的准备（装内核 vs 读快照），汇合点之后是共用装配（vCPU、事件循环、状态转移）。每读一步只问三个问题：这步建的资源归谁所有、失败时谁回收、之后哪个线程会碰它。三个问题都答得上，这条链就算读透了；答不上的那步，就是要深挖的地方。这套问法对 Cloud Hypervisor 的 vm 构建同样适用，只是它把更多步骤拆进了独立 crate。"
+        },
+        {
+          "kind": "callout",
+          "text": "常见误解：build_microvm 跑完 guest 就在跑了。不是——build 只负责把机器装配到可启动状态并返回 NotStarted，start 是独立的状态转移，vCPU 线程的放行、设备队列的激活都挂在转移上。把装配与启动分开，正是 snapshot 能恢复出一台 Paused 机器、等你显式 resume 的原因。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 示例：迷你 build_microvm——六步装配、失败自动回收、状态机"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面用纯标准库仿写这条链的骨架：Config 校验、建 VM、映射内存、装设备、装内核、配 vCPU，失败时靠 Drop 逆序回收（注意 Vec 元素是插入顺序），再加上 start/pause/resume 状态机。把它敲进一个空 cargo 工程的 src/main.rs 即可，不需要任何依赖。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "迷你 build_microvm：六步装配、Drop 回收与状态机（完整可运行）",
+          "code": "// 仿写 Firecracker build_microvm 的骨架：校验 -> 建 VM -> 映射内存 ->\n// 装设备 -> 装内核 -> 配 vCPU。任一步失败，前面已建的资源靠 Drop 自动回收，\n// 不需要 C 里那种 goto fail 逐个清理。\n\n#[derive(Debug)]\nenum BuildError {\n    InvalidConfig(String),\n    DeviceAttach(String),\n}\n\nimpl std::fmt::Display for BuildError {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        match self {\n            BuildError::InvalidConfig(msg) => write!(f, \"invalid config: {msg}\"),\n            BuildError::DeviceAttach(msg) => write!(f, \"device attach failed: {msg}\"),\n        }\n    }\n}\n\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\nenum VmState {\n    NotStarted,\n    Running,\n    Paused,\n}\n\nstruct GuestMemory {\n    mib: u64,\n}\n\nimpl Drop for GuestMemory {\n    fn drop(&mut self) {\n        println!(\"  drop: guest memory {} MiB unmapped\", self.mib);\n    }\n}\n\nstruct Device {\n    name: &'static str,\n}\n\nimpl Drop for Device {\n    fn drop(&mut self) {\n        println!(\"  drop: device {} detached\", self.name);\n    }\n}\n\nstruct Config {\n    vcpu_count: u8,\n    mem_mib: u64,\n    kernel: &'static str,\n    fail_on_net: bool, // 模拟设备装配中途失败\n}\n\nstruct MicroVm {\n    // 字段声明顺序就是 Drop 顺序：先设备、后内存，和真实关机次序一致。\n    devices: Vec<Device>,\n    memory: GuestMemory,\n    vcpu_count: u8,\n    state: VmState,\n}\n\nimpl MicroVm {\n    fn transition(&mut self, to: VmState, allowed_from: VmState) -> Result<(), String> {\n        if self.state != allowed_from {\n            return Err(format!(\"illegal transition {:?} -> {:?}\", self.state, to));\n        }\n        self.state = to;\n        Ok(())\n    }\n    fn start(&mut self) -> Result<(), String> {\n        self.transition(VmState::Running, VmState::NotStarted)\n    }\n    fn pause(&mut self) -> Result<(), String> {\n        self.transition(VmState::Paused, VmState::Running)\n    }\n    fn resume(&mut self) -> Result<(), String> {\n        self.transition(VmState::Running, VmState::Paused)\n    }\n}\n\nfn build_microvm(cfg: &Config) -> Result<MicroVm, BuildError> {\n    println!(\"[1] validate config\");\n    if cfg.vcpu_count == 0 {\n        return Err(BuildError::InvalidConfig(\"vcpu_count must be >= 1\".into()));\n    }\n    if cfg.mem_mib < 128 {\n        return Err(BuildError::InvalidConfig(\"mem_mib must be >= 128\".into()));\n    }\n    println!(\"[2] open /dev/kvm, create VM fd\");\n    println!(\n        \"[3] mmap guest memory {} MiB, register memory slots\",\n        cfg.mem_mib\n    );\n    let memory = GuestMemory { mib: cfg.mem_mib };\n\n    println!(\"[4] attach devices to MMIO bus\");\n    let mut devices = Vec::new();\n    for name in [\"serial\", \"rtc\", \"block\"] {\n        println!(\"    attach {name}\");\n        devices.push(Device { name });\n    }\n    if cfg.fail_on_net {\n        // 直接 return：devices 与 memory 在栈上被 drop，逆序自动回收。\n        return Err(BuildError::DeviceAttach(\"net: tap open failed\".into()));\n    }\n    println!(\"    attach net\");\n    devices.push(Device { name: \"net\" });\n\n    println!(\n        \"[5] load kernel {} into guest memory, write boot params\",\n        cfg.kernel\n    );\n    println!(\n        \"[6] create {} vCPU(s), set regs/sregs, spawn vCPU threads\",\n        cfg.vcpu_count\n    );\n\n    // 所有权一次性移交：调用方拿到的就是一台完整、可启动的机器，\n    // 不存在「建了一半的 Vmm」这种中间状态泄漏到外面。\n    Ok(MicroVm {\n        devices,\n        memory,\n        vcpu_count: cfg.vcpu_count,\n        state: VmState::NotStarted,\n    })\n}\n\nfn main() {\n    let good = Config {\n        vcpu_count: 2,\n        mem_mib: 512,\n        kernel: \"vmlinux\",\n        fail_on_net: false,\n    };\n    let mut vm = build_microvm(&good).expect(\"build should succeed\");\n    println!(\n        \"built: {} vCPU, {} MiB, {} devices, state {:?}\",\n        vm.vcpu_count,\n        vm.memory.mib,\n        vm.devices.len(),\n        vm.state\n    );\n    vm.start().unwrap();\n    println!(\"after start:  {:?}\", vm.state);\n    println!(\"resume while running: {:?}\", vm.resume());\n    vm.pause().unwrap();\n    vm.resume().unwrap();\n    println!(\"after pause+resume: {:?}\", vm.state);\n    println!(\"dropping vm:\");\n    drop(vm);\n\n    println!(\"\\n-- build that fails at net attach --\");\n    let bad = Config {\n        fail_on_net: true,\n        ..good\n    };\n    match build_microvm(&bad) {\n        Ok(_) => println!(\"unexpected success\"),\n        Err(e) => println!(\"build failed as expected: {e}\"),\n    }\n\n    println!(\"\\n-- invalid config --\");\n    let invalid = Config {\n        vcpu_count: 0,\n        ..good\n    };\n    match build_microvm(&invalid) {\n        Ok(_) => println!(\"unexpected success\"),\n        Err(e) => println!(\"rejected as expected: {e}\"),\n    }\n}"
+        },
+        {
+          "kind": "callout",
+          "text": "预期输出（已在本机 cargo run 实测，clippy -D warnings 零警告）：\n[1] validate config\n[2] open /dev/kvm, create VM fd\n[3] mmap guest memory 512 MiB, register memory slots\n[4] attach devices to MMIO bus\n    attach serial\n    attach rtc\n    attach block\n    attach net\n[5] load kernel vmlinux into guest memory, write boot params\n[6] create 2 vCPU(s), set regs/sregs, spawn vCPU threads\nbuilt: 2 vCPU, 512 MiB, 4 devices, state NotStarted\nafter start:  Running\nresume while running: Err(\"illegal transition Running -> Running\")\nafter pause+resume: Running\ndropping vm:\n  drop: device serial detached\n  drop: device rtc detached\n  drop: device block detached\n  drop: device net detached\n  drop: guest memory 512 MiB unmapped\n\n-- build that fails at net attach --\n[1] validate config\n[2] open /dev/kvm, create VM fd\n[3] mmap guest memory 512 MiB, register memory slots\n[4] attach devices to MMIO bus\n    attach serial\n    attach rtc\n    attach block\n  drop: device serial detached\n  drop: device rtc detached\n  drop: device block detached\n  drop: guest memory 512 MiB unmapped\nbuild failed as expected: device attach failed: net: tap open failed\n\n-- invalid config --\n[1] validate config\nrejected as expected: invalid config: vcpu_count must be >= 1"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo new day66 后把代码覆盖进 src/main.rs，cargo run 看输出，再跑 cargo clippy -- -D warnings 确认零警告。重点对照两处：失败那次在打印 build failed 之前，三个已装设备与内存已经自动 drop 完毕，你没有写一行清理代码；非法转移 resume 被状态机拒绝并返回 Err，机器状态纹丝不动。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 跟练任务"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "逆序回收版：真实拆解常要求后装的先拆。给 MicroVm 实现显式 shutdown 方法，用 while let Some(dev) = self.devices.pop() 逆序 detach 并打印，drop(vm) 前先调用它；验证输出变成 net、block、rtc、serial，且随后 drop 只剩内存 unmap 一行",
+            "加一步失败点：给 Config 加 fail_on_kernel 开关，在第 5 步装内核时返回新的 BuildError::KernelLoad 变体（记得补 Display 分支）；验证失败时四个设备与内存全部被回收、错误信息正确，并数一数你为新增失败点改了几行——体会 Drop 方案加步骤的边际成本",
+            "画一张启动链图：六步装配每步标出建的资源、归谁所有、失败回收方式、之后哪个线程碰它（API 线程、vCPU 线程、EventManager 线程）；在图边上标出 boot 与 snapshot 两条路径的汇合点应该落在哪一步之后，并写一句理由"
+          ],
+          "verification": "cargo run 输出含逆序 detach 四行、内核加载失败时全量回收、非法转移被拒三处关键证据；clippy -D warnings 零警告；启动链图能口头讲清每步的资源归属与回收方式、汇合点位置的理由"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "为什么 guest 内存映射必须排在装设备与装内核之前？vCPU 线程为什么必须最后起？",
+          "a": "设备装配要往 guest 内存写状态、内核加载要把镜像拷进内存，两者都依赖内存已 mmap 并注册 slot。vCPU 线程一跑就会摸设备与内存，若设备还没装完就放行，guest 的 MMIO 访问会打到不存在的设备上，所以 vCPU 创建与放行排最后，且 build 只到 NotStarted、start 才放行。"
+        },
+        {
+          "q": "build_microvm 第 4 步装 net 失败时，前面三步建的资源如何回收？和 C 的 goto fail 相比差别在哪？",
+          "a": "靠所有权加 Drop：? 触发 return 时，栈上的 devices 与 memory 按声明逆序自动 drop，fd 关闭、mmap 解除，不需要手写清理代码。C 的 goto fail 要为每步维护逆序清理标签，加一步就要改一串标签且容易漏；Rust 版新增步骤只要资源装进有 Drop 的类型，回收自动跟上。"
+        },
+        {
+          "q": "结构体字段顺序与 drop 顺序是什么关系？Vec 里的设备按什么顺序 drop，想要逆序怎么办？",
+          "a": "字段按声明顺序 drop，所以 devices 声明在 memory 之前才能先拆设备后 unmap。Vec 元素按插入顺序 drop，不是逆序；要严格逆序拆解得显式 pop 逐个处理或先 reverse，语言不自动做。"
+        },
+        {
+          "q": "为什么 Vmm 与设备都要包 Arc<Mutex<>>，而 RateLimiter 不需要单独的锁？",
+          "a": "Vmm 被 API 线程与 VMM 事件循环线程共享，设备被 vCPU 线程（MMIO exit）与 EventManager 线程（队列通知）共享，都是真跨线程共享。RateLimiter 是设备内部字段，只在持有设备锁时被访问，跟着设备的锁走即可，不必再套一层。"
+        },
+        {
+          "q": "为什么非法状态转移（如 Running 时 resume）返回 Err 而不是 panic？build 完成为什么不等于 guest 在跑？",
+          "a": "非法转移来自外部 API 调用，是可预期的输入错误，应映射成 API 错误返回，panic 会把整个 VMM 进程带走。build 只装配到 NotStarted，start 是独立转移并负责放行 vCPU 与激活队列；装配与启动分开，snapshot 才能恢复出 Paused 机器等显式 resume。"
+        }
+      ],
+      "checklist": [
+        "能按顺序讲清启动链六步及每步的依赖理由，指出 boot 与 snapshot 路径的汇合点",
+        "能说清失败时 Drop 如何代替 goto fail、半成品状态为何不外泄、字段顺序与 Vec 的 drop 顺序",
+        "能解释 Arc<Mutex<Vmm>> 与设备 Arc<Mutex<dyn ...>> 各自是哪两个线程在共享",
+        "示例 cargo run 输出与预期一致，跟练逆序回收与内核失败版通过且 clippy 零警告",
+        "能画出启动链图并标注每步的资源归属、回收方式与访问线程"
+      ]
     }
   ]
 }
