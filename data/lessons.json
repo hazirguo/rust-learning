@@ -12316,6 +12316,160 @@
         "示例 cargo run 输出与预期一致，跟练逆序回收与内核失败版通过且 clippy 零警告",
         "能画出启动链图并标注每步的资源归属、回收方式与访问线程"
       ]
+    },
+    {
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "detail": "读第 1、2 节：KVM_RUN 进出机制、exit_reason 分类、EINTR 与暂停的关系",
+              "label": "核心讲解",
+              "minutes": "20 分钟"
+            },
+            {
+              "detail": "读第 3 节：地址区间到设备的映射、读回填、无人认领的兜底、锁的粒度",
+              "label": "总线分发",
+              "minutes": "10 分钟"
+            },
+            {
+              "detail": "cargo run 跑通迷你 run loop，逐条 exit 对照输出，特别盯住未知地址读和 EINTR 两条",
+              "label": "敲代码",
+              "minutes": "20 分钟"
+            },
+            {
+              "detail": "做跟练的暂停版，再闭卷答自测题后展开核对",
+              "label": "跟练与自测",
+              "minutes": "10 分钟"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. vCPU 线程就是一个 ioctl 循环"
+        },
+        {
+          "kind": "paragraph",
+          "text": "昨天 build_microvm 把整机装好、start 放行 vCPU 线程，今天看放行之后这颗线程在干什么。答案朴素得像 C 代码：一个循环，每轮调一次 KVM_RUN ioctl。调用前 VMM 和内核共享一块 mmap 出来的 kvm_run 结构；ioctl 一返回，内核已经把退出原因写进这块共享内存的 exit_reason 字段，附带数据（比如 MMIO 的地址和写入值）也写在同一结构里。VMM 读 exit_reason，分发处理，然后下一轮再调 KVM_RUN 重新进入 guest。Firecracker 的 Vcpu::run 和 Cloud Hypervisor 的 vCPU 线程都是这个形状，差别只在分发的细节。"
+        },
+        {
+          "items": [
+            "guest 的绝大多数指令在硬件虚拟化下直接跑，不退出；只有碰到 VMM 模拟的设备（MMIO/PIO）、执行 HLT、关机等事件才 exit 到用户态。所以 exit 频率决定了设备模拟的性能上限，这也是 virtio 把数据面做成共享内存队列、只在 notify 时敲一次 MMIO 的原因——第 58 天的描述符链就是为了少 exit。",
+            "每颗 vCPU 一条宿主线程，线程数等于 vCPU 数；它们和第 64 天的 EventManager 线程分工明确：vCPU 线程只管进出 guest 和寄存器级访问，设备的数据面处理（读队列、搬数据）尽量甩给事件循环，避免堵住 vCPU。",
+            "和 C 版 VMM（如 QEMU 的 kvm_cpu_exec）对照：结构完全一样，Rust 版的增量在类型上——exit 被建模成 enum，match 必须穷尽，新增一种 exit 忘了处理会在编译期报错，而不是运行时落进 default 分支静默吞掉。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "heading",
+          "text": "2. exit 分类：哪些继续跑，哪些停机"
+        },
+        {
+          "kind": "paragraph",
+          "text": "读 run loop 源码时，先把 match 的每个分支归到三类：处理完继续、停机、报错。常见 exit 如下，括号里是处理要点。"
+        },
+        {
+          "items": [
+            "KVM_EXIT_MMIO：guest 读写一段没有 RAM 背书的物理地址，落到设备寄存器。写：把值交给总线分发；读：总线把结果写回 kvm_run 的数据区，guest 重新进入后拿到这个值。读必须回填，漏了 guest 会读到旧数据且极难排查。",
+            "KVM_EXIT_IO：x86 的端口 I/O（PIO），串口 0x3f8、键盘控制器等老设备走这条。分发逻辑和 MMIO 一样，只是地址空间是 16 位端口号。",
+            "KVM_EXIT_HLT：guest 空闲执行 HLT。正确处理是让 vCPU 线程睡下等中断，而不是立刻重进 guest 忙等烧 CPU；有内核 irqchip 时很多 HLT 根本不退出到用户态，退出到用户态的这一档要结合暂停状态判断。",
+            "KVM_EXIT_SHUTDOWN / KVM_EXIT_SYSTEM_EVENT：guest 请求关机或重启，run loop 结束，通知主线程走停机流程——这是正常停机，不是错误。",
+            "KVM_EXIT_FAIL_ENTRY / KVM_EXIT_INTERNAL_ERROR：进入 guest 失败或 KVM 内部错误，这类是真错误，记录现场后停机，不要重试硬撑。",
+            "EINTR 不是 exit_reason：KVM_RUN 被信号打断时 ioctl 直接返回 -1、errno 为 EINTR，exit_reason 无效。这恰恰是 VMM 主动踢 vCPU 的手段——给 vCPU 线程发信号，它从 KVM_RUN 里掉出来，先查暂停/停机标志：有请求就停在安全点，没有就直接重试。暂停、快照（第 60 天）都靠这一脚。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "callout",
+          "text": "常见误解两个。一是把 EINTR 当错误处理、打日志甚至停机——它每轮暂停都会发生，是正常控制流。二是以为 HLT exit 后立刻重进 guest 没事——那等于让空闲的 guest 在宿主上满核空转，沙箱密度直接被吃掉。"
+        },
+        {
+          "kind": "heading",
+          "text": "3. 总线分发：地址区间到设备"
+        },
+        {
+          "kind": "paragraph",
+          "text": "MMIO/PIO exit 只带地址和数据，不知道该给哪个设备。总线（Bus）维护一张区间表：每个设备注册时声明自己占的地址区间，访问进来先按区间找设备，再把区间内偏移交给设备处理。virtio-mmio 设备占 0x200 字节，偏移 0x70 是 Status 寄存器、0x50 是 QueueNotify——第 61 天讲的队列激活，最终就是 guest 往这些偏移写值，顺着今天这条链打到设备。第 66 天装配时设备注册进总线的顺序和地址分配，在这里兑现。"
+        },
+        {
+          "items": [
+            "无人认领的访问必须兜底：读回填全 1（guest 驱动据此判断设备不存在，探测老设备时很常见）、写直接丢弃，并计数或限频打日志。直接 panic 等于 guest 摸一下不存在的地址就能打死 VMM——在沙箱场景这是 guest 触发的宿主 DoS，绝不允许。",
+            "锁的粒度：总线通常被多颗 vCPU 线程共享，访问要拿锁。关键是持锁时间——只做寄存器读写就放，真正的数据面处理（比如 QueueNotify 后搬描述符链）要么在设备内部快速完成，要么 kick 给 EventManager 线程异步做。持着总线锁做长活，会把其他 vCPU 一起堵在 exit 里。",
+            "借用检查器视角：设备以 Arc<Mutex<dyn ...>> 形态存进总线，是因为 vCPU 线程、事件循环、API 线程都可能碰它。这正是第 17 天 Arc<Mutex<T>> 的标准场景；读源码时看到这层包装，先问一句谁和谁共享、锁里做多少活。"
+          ],
+          "kind": "bullets"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 可运行示例：迷你 run loop"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面用脚本队列代替 guest，模拟八次 exit：串口写 OK、写 virtio Status、读回、摸一个不存在的地址、被信号打断、HLT、关机。handle 函数就是 run loop 的分发 match，Bus 是区间分发的最小版。注意 MmioRead 的回填打印和未知地址回全 1 两处。"
+        },
+        {
+          "caption": "src/main.rs：迷你 KVM run loop，脚本代替 guest 产生 exit 序列",
+          "code": "// 模拟一颗 vCPU 的 run loop:真实项目里每次循环是一次 KVM_RUN ioctl,\n// 内核把退出原因写进共享的 kvm_run 结构;这里用脚本队列代替 guest。\nconst VIRTIO_BASE: u64 = 0xd000_0000;\nconst VIRTIO_SIZE: u64 = 0x200;\nconst STATUS_OFFSET: u64 = 0x70; // virtio-mmio Status 寄存器偏移\n\n#[derive(Debug)]\nenum Exit {\n    IoOut { port: u16, data: u8 },          // PIO 写,如串口 0x3f8\n    MmioWrite { addr: u64, data: u32 },     // MMIO 写,打到设备寄存器\n    MmioRead { addr: u64 },                 // MMIO 读,结果要回填给 guest\n    Interrupted,                            // KVM_RUN 被信号打断(EINTR),不是 exit_reason\n    Hlt,                                    // guest 执行 HLT,空闲等待中断\n    Shutdown,                               // guest 请求关机\n}\n\nenum Flow {\n    Continue,\n    Stop(&'static str),\n}\n\n#[derive(Default)]\nstruct Bus {\n    serial: Vec<u8>,       // 串口输出缓冲\n    virtio_status: u32,    // virtio-mmio Status 寄存器\n    unhandled: u32,        // 没人认领的访问计数\n}\n\nimpl Bus {\n    fn io_out(&mut self, port: u16, data: u8) {\n        if port == 0x3f8 {\n            self.serial.push(data);\n        } else {\n            self.unhandled += 1;\n            println!(\"  [bus] 无人认领的 PIO 写 port={port:#x},丢弃\");\n        }\n    }\n\n    fn mmio_write(&mut self, addr: u64, data: u32) {\n        match addr.checked_sub(VIRTIO_BASE) {\n            Some(off) if off < VIRTIO_SIZE && off == STATUS_OFFSET => {\n                self.virtio_status = data;\n                println!(\"  [bus] virtio Status <- {data}\");\n            }\n            Some(off) if off < VIRTIO_SIZE => {\n                println!(\"  [bus] virtio 寄存器 off={off:#x} 写 {data},本例忽略\");\n            }\n            _ => {\n                self.unhandled += 1;\n                println!(\"  [bus] 无人认领的 MMIO 写 addr={addr:#x},丢弃\");\n            }\n        }\n    }\n\n    fn mmio_read(&mut self, addr: u64) -> u32 {\n        match addr.checked_sub(VIRTIO_BASE) {\n            Some(STATUS_OFFSET) => self.virtio_status,\n            _ => {\n                self.unhandled += 1;\n                println!(\"  [bus] 无人认领的 MMIO 读 addr={addr:#x},回填全 1\");\n                u32::MAX // 读不到设备时回全 1,guest 驱动据此判断设备不存在\n            }\n        }\n    }\n}\n\n#[derive(Default)]\nstruct Stats {\n    exits: u32,\n    interrupted: u32,\n    hlt: u32,\n}\n\nfn handle(exit: Exit, bus: &mut Bus, stats: &mut Stats, pause_requested: bool) -> Flow {\n    match exit {\n        Exit::IoOut { port, data } => {\n            bus.io_out(port, data);\n            Flow::Continue\n        }\n        Exit::MmioWrite { addr, data } => {\n            bus.mmio_write(addr, data);\n            Flow::Continue\n        }\n        Exit::MmioRead { addr } => {\n            let v = bus.mmio_read(addr);\n            println!(\"  [vcpu] MMIO 读 {addr:#x} -> {v:#x},回填后重新进入 guest\");\n            Flow::Continue\n        }\n        Exit::Interrupted => {\n            stats.interrupted += 1;\n            if pause_requested {\n                // 信号是 VMM 主动踢 vCPU 出来的手段:先查暂停标志再决定去留\n                Flow::Stop(\"收到暂停请求,vCPU 线程停在安全点\")\n            } else {\n                println!(\"  [vcpu] EINTR 且无暂停请求,直接重试 KVM_RUN\");\n                Flow::Continue\n            }\n        }\n        Exit::Hlt => {\n            stats.hlt += 1;\n            println!(\"  [vcpu] HLT:guest 空闲,等中断唤醒(不忙等)\");\n            Flow::Continue\n        }\n        Exit::Shutdown => Flow::Stop(\"guest 请求关机\"),\n    }\n}\n\nfn main() {\n    // 脚本代替 guest:串口打 OK、写 virtio Status、读回、摸一个不存在的地址、\n    // 被信号打断一次、HLT 一次、最后关机。\n    let script = vec![\n        Exit::IoOut { port: 0x3f8, data: b'O' },\n        Exit::IoOut { port: 0x3f8, data: b'K' },\n        Exit::MmioWrite { addr: VIRTIO_BASE + STATUS_OFFSET, data: 1 },\n        Exit::MmioRead { addr: VIRTIO_BASE + STATUS_OFFSET },\n        Exit::MmioRead { addr: 0xdead_0000 },\n        Exit::Interrupted,\n        Exit::Hlt,\n        Exit::Shutdown,\n    ];\n\n    let mut bus = Bus::default();\n    let mut stats = Stats::default();\n    for exit in script {\n        stats.exits += 1;\n        println!(\"exit #{}: {exit:?}\", stats.exits);\n        if let Flow::Stop(reason) = handle(exit, &mut bus, &mut stats, false) {\n            println!(\"run loop 结束:{reason}\");\n            break;\n        }\n    }\n    println!(\n        \"串口输出={:?} virtio_status={} unhandled={} interrupted={} hlt={}\",\n        String::from_utf8_lossy(&bus.serial),\n        bus.virtio_status,\n        bus.unhandled,\n        stats.interrupted,\n        stats.hlt\n    );\n    assert_eq!(bus.serial, b\"OK\");\n    assert_eq!(bus.virtio_status, 1);\n    assert_eq!(bus.unhandled, 1);\n}",
+          "kind": "code",
+          "lang": "rust"
+        },
+        {
+          "kind": "callout",
+          "text": "运行方法：cargo new day67 后把代码放进 src/main.rs，cargo run。预期输出：八条 exit 依次打印，串口两次写无 bus 日志，Status 写 1 后读回 0x1，未知地址 0xdead0000 读回 0xffffffff 且 unhandled 计数，EINTR 打印直接重试，HLT 打印等中断，最后关机结束；汇总行串口输出为 OK、virtio_status=1、unhandled=1、interrupted=1、hlt=1。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "读真源码的方法：找到 vCPU 线程的 run 函数，先只看 match 的分支清单，把每种 exit 归到继续/停机/报错三类；再挑 MMIO 一条顺着总线追到具体设备，确认读回填发生在哪一层、无人认领时怎么兜底；最后找信号处理和暂停标志，确认 EINTR 分支查的是哪个原子变量。三条线追完，run loop 就读透了。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 跟练任务"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "给示例加暂停版：把 handle 的 pause_requested 传 true，并把脚本里的 Shutdown 换成再来一次 Interrupted，验证 run loop 停在暂停安全点、后面的 exit 不再处理。",
+            "给 Bus 加一个只读寄存器：virtio 区间偏移 0x00 是 MagicValue，读返回 0x74726976（virt 的小端序），写它应被忽略并打印；脚本里加一次读和一次写验证。",
+            "把未知地址的策略改成可配置：Bus 加一个 strict 布尔，strict 时未知 MMIO 写返回错误让 run loop 以报错停机，strict 为 false 时保持丢弃；各跑一次对比输出，并写一句注释说明沙箱场景为什么默认不该 strict。"
+          ],
+          "verification": "三处改动各 cargo run 一次：暂停版输出停在暂停安全点且串口仍为 OK；MagicValue 读回 0x74726976、写被忽略；strict 版在未知写处报错停机、非 strict 版正常跑完。cargo clippy -- -D warnings 零警告。"
+        }
+      ],
+      "checklist": [
+        "能讲清 KVM_RUN 进出机制：共享 kvm_run 结构、exit_reason 分发、为什么 exit 频率决定设备模拟性能",
+        "能把常见 exit 归到继续/停机/报错三类，并说清 MMIO 读必须回填、HLT 不能忙等",
+        "能解释 EINTR 不是 exit_reason、信号踢 vCPU 加暂停标志如何实现暂停与快照前停稳",
+        "能说清总线区间分发、无人认领读回全 1 写丢弃的理由、总线锁短持与数据面甩给事件循环",
+        "示例与跟练三处改动全部 cargo run 通过，clippy 零警告"
+      ],
+      "dayNumber": 67,
+      "goal": "能讲清 vCPU 线程的 run loop 如何用 KVM_RUN 进出 guest、各类 exit 如何分发到设备总线、EINTR 为什么不是错误而是暂停的抓手",
+      "lessonDate": "2026-12-31",
+      "quiz": [
+        {
+          "a": "每次 MMIO 访问都是一次 VM exit：guest 停下、切到宿主 vCPU 线程处理、再切回去，单次成本是微秒级且打断 guest 执行。描述符链让 guest 批量把请求放进共享内存，一次 QueueNotify 的 MMIO 写就能通知宿主处理一整批，把 exit 次数从每请求一次摊薄到每批一次。寄存器级访问（Status、QueueNotify）保留 MMIO 是因为它们低频且需要同步语义。",
+          "q": "为什么 virtio 把数据面做成共享内存描述符链、只在 notify 时敲 MMIO？和 exit 机制有什么关系？"
+        },
+        {
+          "a": "写是单向的，把值交给设备即可；读是请求-响应，VMM 必须把设备返回的值写回 kvm_run 数据区，guest 重新进入后从那里取。漏回填时 guest 读到的是数据区里的旧值（上一次访问的残留），驱动会基于错误状态继续跑，表现为设备探测失败或状态机卡死，且日志里看不出异常，是最难查的一类 bug。",
+          "q": "MMIO 读和写在处理上有什么不对称？读漏了回填会怎样？"
+        },
+        {
+          "a": "EINTR 是 KVM_RUN ioctl 本身被信号打断的返回，内核没有产生 exit，exit_reason 字段无效。VMM 想暂停时给 vCPU 线程发信号，把它从 KVM_RUN 里踢出来；vCPU 掉出来先查暂停/停机原子标志，有请求就停在安全点等待恢复，没有就直接重试 KVM_RUN。快照前暂停所有 vCPU 靠的正是这一脚。",
+          "q": "EINTR 为什么不是 exit_reason？VMM 如何利用它实现暂停？"
+        },
+        {
+          "a": "读回填全 1、写丢弃，计数并限频日志，然后继续跑。guest 探测不存在的设备是正常行为（驱动枚举时就会摸），且在沙箱场景 guest 是不可信的：若摸一下未知地址就能 panic 掉 VMM，等于给 guest 一个打死宿主进程的按钮。凡是 guest 可触发的路径，都不许 panic。",
+          "q": "guest 访问一个没注册任何设备的 MMIO 地址，VMM 应该怎么处理？为什么不能 panic？"
+        },
+        {
+          "a": "总线被所有 vCPU 线程共享，一颗 vCPU 持锁做长活，其他 vCPU 的 MMIO exit 全部堵在锁上，等于一台设备拖住整机。寄存器读写在锁内快速完成；QueueNotify 触发的描述符链处理要么在设备内有界完成，要么 kick 事件fd 交给 EventManager 线程异步做（第 64 天的模型），vCPU 线程尽快放锁重进 guest。",
+          "q": "总线锁为什么必须短持？QueueNotify 的数据面处理应该放在哪？"
+        }
+      ],
+      "summary": "vCPU 线程本质是一个 ioctl 循环：KVM_RUN 进 guest，exit_reason 出来后按 MMIO/PIO/HLT/关机分发，读要回填、没人认领要兜底，被信号打断先查暂停标志再决定重试还是停",
+      "title": "读源码：KVM run loop 与 vCPU 出口分发——MMIO、PIO 与 EINTR",
+      "weekNumber": 10
     }
   ]
 }
