@@ -12470,6 +12470,159 @@
       "summary": "vCPU 线程本质是一个 ioctl 循环：KVM_RUN 进 guest，exit_reason 出来后按 MMIO/PIO/HLT/关机分发，读要回填、没人认领要兜底，被信号打断先查暂停标志再决定重试还是停",
       "title": "读源码：KVM run loop 与 vCPU 出口分发——MMIO、PIO 与 EINTR",
       "weekNumber": 10
+    },
+    {
+      "dayNumber": 68,
+      "weekNumber": 10,
+      "title": "读源码：中断注入——eventfd、irqfd 与中断合并",
+      "lessonDate": "2027-01-01",
+      "goal": "能讲清设备完成如何经 eventfd/irqfd 或 MSI-X 把中断送回 guest、pending 合并与 no_interrupt 抑制如何防中断风暴、轮询结束为何必须复查",
+      "summary": "中断是完成通知的门铃不是数据本身：used 环才是事实，pending 未清时多次完成只合并成一次投递，驱动轮询时可抑制门铃但睡前必须复查 used_idx 防丢唤醒",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "核心讲解",
+              "minutes": "20 分钟",
+              "detail": "读第 1、2 节：两个方向的通知、eventfd/irqfd/ioeventfd 分工、MSI-X 与 GSI"
+            },
+            {
+              "label": "合并与抑制",
+              "minutes": "10 分钟",
+              "detail": "读第 3 节：pending 合并、ISR/InterruptACK、no_interrupt 与 EVENT_IDX、丢唤醒竞态"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "20 分钟",
+              "detail": "cargo run 跑通中断线模拟，逐条对照投递、合并、抑制、mask 挂起四种结局"
+            },
+            {
+              "label": "跟练与自测",
+              "minutes": "10 分钟",
+              "detail": "做跟练的丢唤醒复现版，再闭卷答自测题后展开核对"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 昨天是 guest 敲门，今天是 host 按门铃"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 67 天的 run loop 讲的是 guest 主动访问设备：MMIO/PIO exit 把 vCPU 线程踢出 guest。今天补上反方向：设备在宿主侧异步完成了一批请求（磁盘读完、网络包到了），guest 可能正在 HLT 睡觉，怎么把它叫醒？答案是中断。但先立一条总原则：中断只是门铃，不是数据。完成事实写在共享内存的 used 环里（第 58 天），中断只负责说一句「去看 used 环」。这条原则推出后面所有设计：门铃可以合并、可以抑制、可以延迟，唯独不能在 guest 睡下之后把唯一的叫醒机会丢掉。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "两个方向别混：guest 到 host 的通知是 QueueNotify（MMIO 写，昨天讲的 exit）；host 到 guest 的通知是中断。virtio 一次完整请求往返是：guest 放描述符链、敲 QueueNotify、设备处理、回填 used 环、发中断、guest 醒来收割。两端敲的都是门铃，数据始终在共享内存里。",
+            "和物理硬件对照：真实网卡完成 DMA 后拉中断线或发 MSI 消息，驱动在中断处理里读完成队列。VMM 模拟的是同一契约，只是「拉线」这个动作在宿主侧变成了写一个 eventfd 或调一次 ioctl。读源码时看到 interrupt_evt、irqfd、gsi 这些名字，都是在实现这一下拉线。",
+            "为什么不能靠 guest 轮询省掉中断：轮询烧的是 guest 的 vCPU，也就是宿主的真 CPU。沙箱密度靠的是空闲 guest 真正睡下（昨天的 HLT），中断是让它能睡又能及时醒的前提。高吞吐场景驱动会短暂轮询（第 3 节），但那是优化，不是替代。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. eventfd、irqfd、ioeventfd：三个 fd 两种方向"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Linux 给 VMM 准备了一组 fd 机制，核心思想是让通知不经过 VMM 线程转发。eventfd 本身是个计数型 fd：write 一个 u64 累加计数，epoll 变可读，read 一次取走全部计数并清零。它的合并语义天然适合门铃——连写三次，读端只醒一次。KVM 在它上面做了两个绑定："
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "irqfd（host 到 guest）：用 KVM_IRQFD 把一个 eventfd 绑到某个 GSI（全局中断号）上。之后任何人 write 这个 eventfd，内核直接向 guest 注入对应中断，VMM 线程不用醒来、不用调 ioctl。Firecracker 的 virtio 设备就是给每个设备备一个 interrupt eventfd 并注册为 irqfd，完成时 write 一下即可。设备线程和注入解耦，write 是非阻塞的计数累加，不会堵住数据面。",
+            "ioeventfd（guest 到 host）：用 KVM_IOEVENTFD 把一段 MMIO/PIO 地址绑到 eventfd。guest 往 QueueNotify 写值时，内核匹配地址后直接给 eventfd 计数加一，vCPU 不 exit 到用户态（呼应昨天：exit 是贵的）。设备线程在 epoll 里等这个 fd（第 64 天的 EventManager），醒来处理描述符链。两个方向都绕开了「唤醒一个线程再转发」的串行链。",
+            "MSI-X 是 PCI 设备的版本：每个队列一个中断向量，guest 驱动把向量配置成往某个 LAPIC 地址写特定数据；VMM 侧对应的是带 MSI 路由的 irqfd 或 KVM_SIGNAL_MSI。virtio-mmio 设备没有 PCI，只能共用一条 GSI 中断线，靠 InterruptStatus 寄存器区分是队列完成还是配置变化。读 Cloud Hypervisor 的 vm-virtio 时看到每队列一个 interrupt fd，就是 MSI-X 模型；读 Firecracker 看到每设备一个，就是 mmio 模型。先认模型，再看代码。",
+            "Rust 视角：eventfd 在源码里通常被封装成拥有 fd 的结构体（如 vmm-sys-util 的 EventFd），write 方法内部做一次 8 字节写。所有权语义在这里是实打实的：fd 被谁拥有、克隆出的是 dup 还是借用、设备销毁时 irqfd 如何注销（KVM_IRQFD 带 deassign 标志），都是读源码时要追的生命周期问题，呼应第 47 天的 fd 所有权。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 合并、确认与抑制：防中断风暴的三道闸"
+        },
+        {
+          "kind": "paragraph",
+          "text": "如果每完成一个请求就投递一次中断，guest 会被中断淹没——这正是物理网卡用中断合并（interrupt moderation）解决的问题，virtio 把三道闸做进了协议和设备模型里。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "第一道闸，pending 合并：中断线是电平语义，置位后 guest 未确认之前，再完成多少请求都只是保持置位，不产生新投递。virtio-mmio 里设备置 InterruptStatus 的对应位，guest 处理完写 InterruptACK 清除；清掉之前的新完成自动被合并。示例代码里 coalesced 计数就是这道闸。电平语义的妙处是状态而非事件：guest 任何时候看 ISR，都能知道「有事没处理完」。",
+            "第二道闸，驱动抑制：驱动正忙着收割或轮询时，可以提前告诉设备别按门铃。旧机制是 avail 环 flags 里的 NO_INTERRUPT 位，新机制是 EVENT_IDX：驱动在 avail 环尾写下 used_event（「used_idx 到这个数再叫我」），设备完成时先比对，没到阈值就不发中断。这把「每批一次」进一步摊薄到「攒够一批再叫」，是高吞吐 virtio 的标配。",
+            "第三道闸，mask：MSI-X 向量可被 guest mask，mask 期间的中断挂起在 pending 位里，unmask 后补投递。示例第三段演示的就是这个。它保证 guest 屏蔽中断处理临界区时，完成通知不丢、只是延迟。",
+            "最危险的 bug 是丢唤醒竞态：驱动检查 used 环没新完成、准备睡下，设备恰在此时完成并因为抑制标志没发中断，guest 睡死。防法是顺序纪律：驱动先清抑制、再复查 used_idx，复查后仍无新完成才睡；设备侧先回填 used 环、再读抑制标志决定发不发。两侧都「先发布事实、再看对方标志」，竞态窗口就被堵死。示例第二段的轮询结束复查就是驱动侧那一半。读源码时凡看到 no_interrupt、used_event 的读写，都问一句：和 used_idx 的更新顺序对不对？"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "常见误解两个。一是以为中断次数等于完成次数——合并和抑制之后两者毫无对应关系，排查性能问题要看 used_idx 推进和中断投递两个计数，别拿一个推另一个。二是以为 write eventfd 失败要重试或 panic——计数溢出等极端情况之外它几乎不失败，真失败说明 fd 已关或设备在销毁，记录后走设备错误路径即可，不要让数据面线程死在门铃上。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 可运行示例：中断线模拟"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面把一条中断线建模成 pending/masked 两个状态位加三个计数，依次演示：正常投递、pending 期间两次完成被合并、轮询期抑制加复查、mask 挂起后 unmask 补投递，最后用一个计数型 EventFd 演示连写三次只醒一次。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "src/main.rs：中断线模拟——投递、合并、抑制、mask 与 eventfd 计数",
+          "code": "// 模拟 host -> guest 的中断线:设备完成请求后 raise 中断,\n// guest 读 ISR / 写 InterruptACK 确认。pending 期间再 raise 只合并,不重复投递。\n#[derive(Default)]\nstruct IrqLine {\n    pending: bool,   // 已置位、guest 尚未确认(ISR 里能看到)\n    masked: bool,    // MSI-X 向量被 mask:pending 保留,unmask 后才投递\n    delivered: u32,  // 真正投递给 guest 的次数\n    coalesced: u32,  // pending 期间被合并掉的 raise 次数\n    suppressed: u32, // 驱动设了 no_interrupt(轮询中),设备主动不发\n}\n\nimpl IrqLine {\n    fn raise(&mut self, why: &str) {\n        if self.pending {\n            self.coalesced += 1;\n            println!(\"  [irq] {why}:已 pending,合并(coalesced={})\", self.coalesced);\n            return;\n        }\n        self.pending = true;\n        if self.masked {\n            println!(\"  [irq] {why}:向量被 mask,pending 挂起不投递\");\n        } else {\n            self.delivered += 1;\n            println!(\"  [irq] {why}:投递中断 #{}\", self.delivered);\n        }\n    }\n\n    fn unmask(&mut self) {\n        self.masked = false;\n        if self.pending {\n            self.delivered += 1;\n            println!(\"  [irq] unmask:挂起的 pending 立即投递 #{}\", self.delivered);\n        }\n    }\n\n    fn ack(&mut self) {\n        // guest 读 ISR 或写 InterruptACK:清 pending,之后的新完成才能再投递\n        self.pending = false;\n        println!(\"  [guest] ack:ISR 已清\");\n    }\n}\n\n#[derive(Default)]\nstruct Device {\n    used_idx: u16, // 已完成的描述符总数(used 环位置)\n    irq: IrqLine,\n}\n\nimpl Device {\n    fn complete(&mut self, n: u16, no_interrupt: bool) {\n        self.used_idx = self.used_idx.wrapping_add(n);\n        println!(\"[dev] 完成 {n} 个请求,used_idx={}\", self.used_idx);\n        if no_interrupt {\n            // 驱动正在轮询,提前告诉设备别发中断(virtio 的 no_interrupt / EVENT_IDX)\n            self.irq.suppressed += 1;\n            println!(\"  [dev] 驱动 no_interrupt 置位,抑制中断\");\n        } else {\n            self.irq.raise(\"used 环更新\");\n        }\n    }\n}\n\n// eventfd 是计数型 fd:多次 write 累加,一次 read 全部取走。\n// irqfd 把它绑到 GSI 上,write 即注入中断,VMM 线程不用醒来转发。\n#[derive(Default)]\nstruct EventFd {\n    counter: u64,\n    wakeups: u32,\n}\n\nimpl EventFd {\n    fn write(&mut self, v: u64) {\n        self.counter += v;\n    }\n    fn read(&mut self) -> u64 {\n        let v = self.counter;\n        self.counter = 0;\n        if v > 0 {\n            self.wakeups += 1;\n        }\n        v\n    }\n}\n\nfn main() {\n    let mut dev = Device::default();\n\n    // 1) 正常完成 -> 投递;pending 未清时再完成两次 -> 只合并\n    dev.complete(1, false);\n    dev.complete(2, false);\n    dev.complete(1, false);\n    dev.irq.ack();\n\n    // 2) 驱动轮询期抑制中断;轮询结束必须复查 used_idx,否则丢完成通知\n    let seen_before_poll = dev.used_idx;\n    dev.complete(3, true);\n    println!(\n        \"[guest] 轮询结束复查:used_idx {} -> {},{}\",\n        seen_before_poll,\n        dev.used_idx,\n        if dev.used_idx != seen_before_poll {\n            \"发现抑制期间的完成,自己处理,不等中断\"\n        } else {\n            \"无新完成,可以睡下等中断\"\n        }\n    );\n\n    // 3) MSI-X 向量被 mask 时完成:pending 挂起,unmask 后补投递\n    dev.irq.masked = true;\n    dev.complete(1, false);\n    dev.irq.unmask();\n    dev.irq.ack();\n\n    // 4) eventfd 合并:连写 3 次,读端只醒一次、拿到总计数\n    let mut efd = EventFd::default();\n    efd.write(1);\n    efd.write(1);\n    efd.write(1);\n    println!(\"[eventfd] 连写 3 次后 read={} wakeups={}\", efd.read(), efd.wakeups);\n\n    println!(\n        \"汇总 used_idx={} delivered={} coalesced={} suppressed={}\",\n        dev.used_idx, dev.irq.delivered, dev.irq.coalesced, dev.irq.suppressed\n    );\n    assert_eq!(dev.used_idx, 8);\n    assert_eq!(dev.irq.delivered, 2);\n    assert_eq!(dev.irq.coalesced, 2);\n    assert_eq!(dev.irq.suppressed, 1);\n    assert_eq!(efd.wakeups, 1);\n}"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo new day68 后把代码放进 src/main.rs，cargo run。预期输出：第一次完成投递中断 #1，随后两次完成各打印已 pending 合并，ack 后轮询期完成 3 个被抑制、复查发现 used_idx 从 4 变 7，mask 期间完成挂起、unmask 补投递 #2，eventfd 连写 3 次 read 得 3 且 wakeups 为 1；汇总 used_idx=8、delivered=2、coalesced=2、suppressed=1。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "读真源码的方法：先认模型——这台设备是 mmio 共用 GSI 还是 PCI 每队列 MSI-X 向量；再找完成路径的最后一行，看它 write 的是哪个 eventfd、这个 fd 在装配时（第 66 天）如何注册成 irqfd；最后找抑制判断，确认 used 环回填和读 no_interrupt/used_event 的先后顺序。三条线追完，通知面就读透了。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 跟练任务"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "复现丢唤醒：改出一个错误版本——驱动先复查 used_idx 再清抑制标志，中间插入一次被抑制的完成，打印出「guest 睡下且无中断 pending」的死局；再把顺序改回先清抑制后复查，验证同一时序下能发现完成。写一句注释说明两侧的顺序纪律。",
+            "加 EVENT_IDX 阈值：给 Device 加 used_event 字段，complete 时仅当 used_idx 越过阈值才 raise（注意 u16 回绕时用 wrapping_sub 比较）；脚本里设阈值为 4，分三次各完成 1 个、2 个、2 个，验证前两次不发、第三次才投递。",
+            "给 EventFd 加非阻塞语义：read 时计数为 0 返回 None 并打印 would-block；连续 read 两次验证第二次走 would-block 分支，并说明为什么 epoll 边缘触发下读端必须循环读到 would-block（呼应第 64 天）。"
+          ],
+          "verification": "三处改动各 cargo run 一次：错误版打印睡死死局、修正版发现完成；EVENT_IDX 版只在越过阈值时投递一次；EventFd 第二次 read 走 would-block。cargo clippy -- -D warnings 零警告。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "为什么说中断只是门铃、used 环才是事实？这个区分推出哪些设计？",
+          "a": "完成的数据和数量都写在共享内存的 used 环里，中断只通知 guest 去看。既然事实在环里，门铃就可以合并（pending 未清不重复投递）、抑制（驱动轮询时不发）、延迟（mask 挂起），guest 醒来后按 used_idx 收割全部完成即可，不依赖中断次数。唯一红线是不能丢掉 guest 睡下后的唯一叫醒机会，所以抑制必须配复查顺序纪律。"
+        },
+        {
+          "q": "irqfd 和 ioeventfd 分别解决哪个方向的通知？共同思想是什么？",
+          "a": "irqfd 是 host 到 guest：eventfd 绑 GSI，write 即由内核注入中断，VMM 线程不参与转发。ioeventfd 是 guest 到 host：MMIO 地址绑 eventfd，guest 写 QueueNotify 时内核直接给 eventfd 计数，vCPU 不 exit，设备线程经 epoll 醒来。共同思想是把通知面下沉到内核的 fd 机制，绕开唤醒线程再转发的串行链，并顺带获得计数合并语义。"
+        },
+        {
+          "q": "virtio-mmio 和 virtio-pci 的中断模型有什么区别？读源码时怎么认？",
+          "a": "mmio 设备没有 PCI，全设备共用一条 GSI 中断线，靠 InterruptStatus 寄存器区分队列完成与配置变化，guest 写 InterruptACK 确认。PCI 设备用 MSI-X，每队列一个向量，可独立 mask，pending 位挂起未投递中断。认模型看装配代码：每设备一个 interrupt eventfd 是 mmio 模型，每队列一个是 MSI-X 模型。"
+        },
+        {
+          "q": "no_interrupt / EVENT_IDX 抑制为什么会引入丢唤醒竞态？两侧的顺序纪律是什么？",
+          "a": "竞态窗口在驱动检查完 used 环、尚未睡下之间：设备此时完成并因抑制标志不发中断，驱动睡死且无人再叫。纪律是两侧都先发布事实再看对方标志：驱动先清抑制再复查 used_idx，复查无新完成才睡；设备先回填 used 环再读抑制标志决定是否发中断。这样任何时序下，要么复查能看到完成，要么设备会发中断。"
+        },
+        {
+          "q": "eventfd 为什么是计数型而不是布尔型？对 VMM 有什么好处？",
+          "a": "计数让多次 write 累加、一次 read 取走总量，读端醒一次就知道积压了多少通知，天然合并。write 非阻塞且几乎不失败，数据面线程按门铃不会被堵；epoll 可读性由计数是否大于零决定，和事件循环模型严丝合缝。布尔型则无法区分一次和多次，在边缘触发下容易丢通知。"
+        }
+      ],
+      "checklist": [
+        "能讲清两个通知方向：QueueNotify 是 guest 敲 host、中断是 host 按 guest 门铃，数据始终在共享内存",
+        "能区分 irqfd 与 ioeventfd 的方向与绑定方式，并说清 eventfd 计数合并的语义",
+        "能区分 virtio-mmio 共用 GSI 与 MSI-X 每队列向量的中断模型",
+        "能说清 pending 合并、no_interrupt/EVENT_IDX 抑制、mask 挂起三道闸，以及丢唤醒竞态的顺序纪律",
+        "示例与跟练三处改动全部 cargo run 通过，clippy 零警告"
+      ]
     }
   ]
 }
