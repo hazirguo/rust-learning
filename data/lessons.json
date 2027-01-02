@@ -12623,6 +12623,159 @@
         "能说清 pending 合并、no_interrupt/EVENT_IDX 抑制、mask 挂起三道闸，以及丢唤醒竞态的顺序纪律",
         "示例与跟练三处改动全部 cargo run 通过，clippy 零警告"
       ]
+    },
+    {
+      "dayNumber": 69,
+      "weekNumber": 10,
+      "title": "项目实操：拼一台最小 VMM——队列、限速、事件与中断联调",
+      "lessonDate": "2027-01-02",
+      "goal": "把第 58、64、65、68 天的零件拼成一条完整请求链：提交、kick、限速处理、回填 used、raise 中断、guest 收割，并能按症状定位联调故障",
+      "summary": "联调的本质是守住四条契约：未激活不处理、kick 只计数不处理、限速挡住的请求留在 avail 不取走、先回填 used 再 raise 中断",
+      "body": [
+        {
+          "kind": "timeTable",
+          "rows": [
+            {
+              "label": "拼装图",
+              "minutes": "15 分钟",
+              "detail": "读第 1、2 节：四件套各自的契约、一条请求的六步生命周期、所有权归谁"
+            },
+            {
+              "label": "故障定位",
+              "minutes": "10 分钟",
+              "detail": "读第 3 节：按症状查契约的联调表，先想清楚再动手"
+            },
+            {
+              "label": "敲代码",
+              "minutes": "25 分钟",
+              "detail": "cargo run 跑通最小 VMM，逐行对照激活拒绝、限速留队、中断合并、refill 后再跑"
+            },
+            {
+              "label": "跟练与自测",
+              "minutes": "10 分钟",
+              "detail": "做跟练第 1 项（字节桶），其余留作周末加练；闭卷答自测题后展开核对"
+            }
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "1. 今天不学新零件，把零件拼成整机"
+        },
+        {
+          "kind": "paragraph",
+          "text": "第 9、10 周读了两周源码，零件已经齐了：第 58 天的描述符队列、第 61 天的设备激活契约、第 64 天的事件循环、第 65 天的 token bucket 限速、第 66 天的装配顺序、第 67 天的 QueueNotify、第 68 天的中断注入。今天的项目实操把它们拼成一台最小 VMM 的数据面：一个 virtio 风格的设备，guest 放请求、敲门铃，设备在限速内处理、回填完成环、按中断门铃，guest 醒来收割。拼装时你会发现，联调出 bug 的地方几乎从不在零件内部，而在零件之间的契约上——谁先谁后、谁拥有状态、挡住时请求去哪。所以今天的讲解只讲契约，代码只做拼装。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "一条请求的六步生命周期：guest 把描述符放进 avail 环；guest 写 QueueNotify（kick）；事件循环被 eventfd 唤醒，调用设备的处理函数；设备先问限速器要 token，拿到才取走描述符处理；处理完先回填 used 环，再 raise 中断；guest 被中断叫醒，按 used_idx 收割完成并 ack。六步里每一步都对应前面某一天的结论，今天把它们串成一条链。",
+            "四件套的分工：队列管「请求在哪」，事件管「什么时候处理」，限速管「处理多快」，中断管「怎么叫醒 guest」。分工不清是联调 bug 的头号来源——比如在 kick 的路径里直接处理请求（把事件和处理合并），guest 的 vCPU 线程就会被设备处理拖住，这正是 ioeventfd 要绕开的串行链（第 68 天）。",
+            "和 C 版 VMM 对照：QEMU 里这条链靠回调和 AioContext 串起来，状态散在各结构体里靠约定维持；Rust 版把状态收进 Device 一个结构体、方法就是契约的执行点，借用检查器还会逼你想清楚「处理循环里同时借 avail 和 irq」这类问题——今天的代码用 &mut self 的方法把整台设备当一个借用单位，简单且够用；真源码里设备状态常被 Arc<Mutex<...>> 包起来供多线程共享（第 17 天），那是并发版的同一契约。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "2. 四条契约：联调时守住它们"
+        },
+        {
+          "kind": "paragraph",
+          "text": "把代码写出来之前，先把四条契约写在纸上。它们全部来自前两周的源码阅读，今天只是第一次同时生效。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "契约一，未激活不处理：队列参数没配齐、设备没激活之前，提交和 kick 都不该产生任何处理（第 61 天的 activate 契约）。示例里激活前提交直接返回 Err——装配顺序错了就该早失败，而不是让请求悄悄进一个没就绪的队列（第 66 天）。真实系统里 guest 在驱动 probe 完成前不会放请求，所以这条契约更多是防 VMM 自己的装配 bug。",
+            "契约二，kick 只计数不处理：QueueNotify 的落点是 eventfd 计数加一，处理发生在事件循环线程（第 64、68 天）。示例里 kick() 只做 kick_count += 1，run_once() 才真正处理；连 kick 两次只跑一轮处理，计数被一次取走——这正是 eventfd 的合并语义。反过来，如果处理函数只处理一个请求就返回、指望下一次 kick 再处理下一个，合并过的 kick 就会让请求饿死：处理循环必须把 avail 排空或排到限速为止，不能假设 kick 次数等于请求数。",
+            "契约三，限速挡住的请求留在 avail，不取走、不丢：处理循环先 peek 队首、再向限速器要 token，拿到才 pop（第 65 天的原子扣账）。顺序反过来——先 pop 再发现没 token——请求就悬空了，要么丢、要么得塞回去还要保证顺序。留在 avail 里还有个好处：guest 能看到自己的请求还没被消费，背压自然传导回 guest 驱动。refill 之后需要有人再 kick 一次设备，真实系统里这是限速器的定时器事件（第 64 天的 timerfd 角色），示例里手动 refill 加 kick 模拟这一步。",
+            "契约四，先回填 used，再 raise 中断：完成事实先发布、门铃后按（第 68 天的顺序纪律）。示例里 used.push 和 used_idx 递增都在 irq.raise() 之前。反过来先 raise，guest 可能醒来发现 used 环没新东西，以为是虚假中断回去睡，真正的完成就再也叫不醒它。中断合并也在这条契约下自然成立：pending 未清时多次完成只投递一次，guest 按 used_idx 一次收割全部。"
+          ]
+        },
+        {
+          "kind": "heading",
+          "text": "3. 按症状查契约：联调故障表"
+        },
+        {
+          "kind": "paragraph",
+          "text": "拼装完跑不通时，不要逐行读代码，按症状对契约。下面四种症状覆盖了数据面联调的大多数情况，排查顺序就是契约顺序。"
+        },
+        {
+          "kind": "bullets",
+          "items": [
+            "症状：提交了请求，used 环永远不动。先查激活：队列是否 activate、地址是否配好；再查 kick：QueueNotify 是否真的到达设备（ioeventfd 地址匹配对不对）；最后查事件循环：fd 是否注册、处理函数是否被调用。三个计数——提交数、kick 数、处理轮数——哪个断在哪，一眼定位。",
+            "症状：used 环在动，guest 不醒。查中断路径：raise 是否在回填之后、pending 是否被上一次未 ack 的状态卡住、向量是否被 mask、no_interrupt 是否被驱动置位后忘了清。记住中断次数不等于完成次数（第 68 天），要看的是 pending 状态和 used_idx 是否对得上。",
+            "症状：请求偶尔丢一个、或顺序乱。查限速与队列的交界：是不是先 pop 后扣 token、扣账失败时请求去了哪；查处理循环是否排空 avail，还是处理一个就等下一次 kick（合并 kick 饿死请求）。丢请求几乎总是「取走和确认完成之间没有原子性」。",
+            "症状：吞吐上不去或 CPU 烧满。吞吐低查限速参数和 refill 定时器粒度（第 65 天：桶太小或 refill 太稀）；CPU 烧满查是不是在忙轮询 avail 或中断风暴——pending 合并和 EVENT_IDX 抑制没生效时，每完成一个请求就一次中断加一次 exit，guest 和 host 互相踢醒。性能问题先数三件事：每秒 kick 数、中断数、exit 数，再谈优化。"
+          ]
+        },
+        {
+          "kind": "callout",
+          "text": "常见误解：联调就是把各模块的测试都跑绿再接上。模块测试绿只证明零件内部对，契约问题——顺序、所有权、挡住时请求去哪、合并语义下谁负责排空——只有整链跑起来才暴露。所以今天的验收不看单个函数，看一条请求六步走完、限速挡住时不丢、refill 后能续跑。这也是第 11 周毕业项目的验收方式：先定契约和整链测试，再填实现。"
+        },
+        {
+          "kind": "heading",
+          "text": "4. 可运行示例：最小 VMM 数据面"
+        },
+        {
+          "kind": "paragraph",
+          "text": "下面把四件套拼进一个 Device：avail/used 两个队列、token bucket、带合并的中断线、kick 计数。脚本依次演示激活前提交被拒、5 个请求连 kick 两次、第一轮限速完成 3 个留 2 个、refill 后第二轮完成剩余 2 个。注意 used_idx 单调递增、收割不回退，和真实 used 环一致。"
+        },
+        {
+          "kind": "code",
+          "lang": "rust",
+          "caption": "src/main.rs：最小 VMM 联调——队列、限速、事件 kick 与中断合并",
+          "code": "// 最小 VMM 联调:avail 队列(第 58 天)+ 事件 kick(第 64 天)\n// + token bucket 限速(第 65 天)+ 中断合并(第 68 天)。\n// 一条请求走完:guest 放描述符 -> kick -> 设备限速处理 -> 回填 used -> raise 中断。\nuse std::collections::VecDeque;\n\n#[derive(Debug, Clone, Copy)]\nstruct Req {\n    id: u32,\n    len: u32, // 本课按请求数限速,len 留给跟练改字节桶\n}\n\nstruct TokenBucket {\n    tokens: u32,\n    capacity: u32,\n    refill_per_tick: u32,\n}\n\nimpl TokenBucket {\n    fn new(capacity: u32, refill_per_tick: u32) -> Self {\n        Self { tokens: capacity, capacity, refill_per_tick }\n    }\n    fn refill(&mut self, ticks: u32) {\n        self.tokens = (self.tokens + self.refill_per_tick * ticks).min(self.capacity);\n    }\n    fn try_consume(&mut self) -> bool {\n        if self.tokens == 0 {\n            return false;\n        }\n        self.tokens -= 1;\n        true\n    }\n}\n\n#[derive(Default)]\nstruct IrqLine {\n    pending: bool,\n    delivered: u32,\n    coalesced: u32,\n}\n\nimpl IrqLine {\n    fn raise(&mut self) {\n        if self.pending {\n            self.coalesced += 1;\n        } else {\n            self.pending = true;\n            self.delivered += 1;\n            println!(\"  [irq] 投递中断 #{}\", self.delivered);\n        }\n    }\n    fn ack(&mut self) {\n        self.pending = false;\n        println!(\"  [guest] ack,ISR 已清\");\n    }\n}\n\nstruct Device {\n    activated: bool,          // 第 61 天:未激活的队列不处理请求\n    avail: VecDeque<Req>,     // guest 放、设备取(真实系统里在共享内存)\n    used: Vec<(u32, u32)>,    // 设备回填 (id, len),guest 收割后清空\n    used_idx: u32,            // 单调递增的完成总数,收割不回退(真实 used 环同理)\n    bucket: TokenBucket,\n    irq: IrqLine,\n    kick_count: u64,          // eventfd 计数:多次 kick 累加,一次处理取走\n}\n\nimpl Device {\n    fn new(capacity: u32, refill_per_tick: u32) -> Self {\n        Self {\n            activated: false,\n            avail: VecDeque::new(),\n            used: Vec::new(),\n            used_idx: 0,\n            bucket: TokenBucket::new(capacity, refill_per_tick),\n            irq: IrqLine::default(),\n            kick_count: 0,\n        }\n    }\n\n    fn activate(&mut self) {\n        self.activated = true;\n        println!(\"[vmm] 设备激活,队列就绪\");\n    }\n\n    fn submit(&mut self, req: Req) -> Result<(), &'static str> {\n        if !self.activated {\n            return Err(\"队列未激活,拒绝提交\");\n        }\n        self.avail.push_back(req);\n        Ok(())\n    }\n\n    fn kick(&mut self) {\n        // QueueNotify 的宿主侧落点:只计数,不直接处理(处理归事件循环)\n        self.kick_count += 1;\n    }\n\n    /// 事件循环被 kick 唤醒后调用一次:能处理多少处理多少,\n    /// 限速挡住的请求留在 avail 里(不取走、不丢),等 refill 后再跑。\n    fn run_once(&mut self) -> usize {\n        let kicks = self.kick_count;\n        self.kick_count = 0;\n        let mut done = 0;\n        while let Some(&req) = self.avail.front() {\n            if !self.bucket.try_consume() {\n                println!(\n                    \"[dev] 限速:tokens=0,{} 个请求留在 avail 等 refill(kicks={kicks})\",\n                    self.avail.len()\n                );\n                break;\n            }\n            self.avail.pop_front();\n            self.used.push((req.id, req.len));\n            self.used_idx += 1;\n            done += 1;\n            println!(\"[dev] 完成 req#{} len={} used_idx={}\", req.id, req.len, self.used_idx);\n            self.irq.raise(); // 先回填 used 再 raise:顺序纪律(第 68 天)\n        }\n        done\n    }\n\n    fn harvest(&mut self) -> Vec<(u32, u32)> {\n        let done = std::mem::take(&mut self.used);\n        println!(\"[guest] 收割 {} 个完成: {:?}\", done.len(), done);\n        done\n    }\n}\n\nfn main() {\n    let mut dev = Device::new(3, 2); // 桶容量 3,每 tick 补 2\n\n    // 1) 未激活先提交:被拒(装配顺序错了就该早失败,第 66 天)\n    let early = dev.submit(Req { id: 0, len: 64 });\n    println!(\"[guest] 激活前提交: {:?}\", early.unwrap_err());\n    assert!(early.is_err());\n\n    dev.activate();\n\n    // 2) guest 一口气放 5 个请求,kick 两次(门铃合并,处理只跑一轮)\n    for id in 1..=5 {\n        dev.submit(Req { id, len: 64 * id }).unwrap();\n    }\n    dev.kick();\n    dev.kick();\n\n    // 3) 第一轮:桶里 3 个 token,完成 3 个,2 个被限速留在 avail\n    let done1 = dev.run_once();\n    assert_eq!(done1, 3);\n    assert_eq!(dev.avail.len(), 2);\n    assert_eq!(dev.irq.delivered, 1); // 3 次完成只投递 1 次中断\n    assert_eq!(dev.irq.coalesced, 2);\n    dev.irq.ack();\n    assert_eq!(dev.harvest().len(), 3);\n\n    // 4) 时间推进 1 tick,refill 2 个 token;定时器事件再次 kick 设备\n    dev.bucket.refill(1);\n    dev.kick();\n    let done2 = dev.run_once();\n    assert_eq!(done2, 2);\n    assert!(dev.avail.is_empty());\n    assert_eq!(dev.irq.delivered, 2);\n    dev.irq.ack();\n    assert_eq!(dev.harvest().len(), 2);\n\n    println!(\n        \"汇总 done={} delivered={} coalesced={} avail_left={}\",\n        done1 + done2,\n        dev.irq.delivered,\n        dev.irq.coalesced,\n        dev.avail.len()\n    );\n    assert_eq!(done1 + done2, 5);\n    assert_eq!(dev.used_idx, 5);\n}"
+        },
+        {
+          "kind": "paragraph",
+          "text": "运行方法：cargo new day69 后把代码放进 src/main.rs，cargo run。预期输出：激活前提交打印拒绝原因；激活后完成 req#1 到 req#3、只投递中断 #1（后两次完成被合并），限速打印 2 个请求留在 avail；guest ack 并收割 3 个；refill 后完成 req#4、req#5 并投递中断 #2；汇总 done=5、delivered=2、coalesced=3、avail_left=0。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "读代码时对照四条契约找落点：submit 里的激活检查是契约一；kick 只计数、run_once 排空到限速为止是契约二；run_once 先 peek 队首、try_consume 成功才 pop_front 是契约三；used.push 在 irq.raise 之前是契约四。明天周日复盘会把第 10 周五天加今天拼成一张图，并定第 11 周毕业项目选哪个——今天这台最小 VMM 的骨架，恰好是三个候选项目共同的地基。"
+        },
+        {
+          "kind": "heading",
+          "text": "5. 跟练任务"
+        },
+        {
+          "kind": "practice",
+          "steps": [
+            "改字节桶：把限速从按请求数改成按字节数——try_consume 改为 try_consume_bytes(len)，桶容量改 512、每 tick 补 256。验证第一轮只能完成 req#1（64）和 req#2（128），req#3（192）因剩余 token 不够被挡住留在队首，并思考队首大请求挡住后面小请求是特性还是 bug（真实限速器怎么选，呼应第 65 天）。",
+            "加定时器自 kick：给 Device 加 on_timer(ticks) 方法，内部 refill 后若 avail 非空则自动 kick 并 run_once 一轮，脚本里不再手动 kick 第二轮。验证输出与原版一致，并说明为什么 refill 事件必须和 kick 走同一个事件循环（第 64 天）。",
+            "加关机路径：加 shutdown() 方法——拒绝新提交、把 avail 里剩余请求逐个以错误完成回填 used（len 记 0）、raise 一次中断。脚本中途 shutdown 一次，验证 guest 能收割到全部请求的结局、没有请求悬空，并对照第 66 天的失败回收顺序。"
+          ],
+          "verification": "三处改动各 cargo run 一次：字节桶版第一轮完成 2 个、req#3 留在队首；定时器版第二轮无需手动 kick 自动完成；关机版每个已提交请求都有 used 结局。cargo clippy -- -D warnings 零警告。"
+        }
+      ],
+      "quiz": [
+        {
+          "q": "为什么 kick 只计数、不直接处理请求？处理循环为什么必须排空 avail 而不能处理一个就返回？",
+          "a": "kick 的落点是 eventfd 计数，处理归事件循环线程，这样 guest 的 vCPU 线程不被设备处理拖住，通知面和数据面解耦。eventfd 是合并语义：连 kick 多次读端只醒一次，所以处理轮数和请求数没有对应关系；若处理一个就返回、指望下一次 kick，合并掉的 kick 会让剩余请求饿死。处理循环必须把 avail 排空或排到限速为止。"
+        },
+        {
+          "q": "限速挡住请求时，为什么要先 peek 队首、扣到 token 才 pop？先 pop 后扣会出什么问题？",
+          "a": "先 pop 后发现没 token，请求已经离开队列却没被处理，悬空状态下要么丢、要么塞回队首还要保序，关机或出错时还容易漏。先 peek 再扣账、扣到才取走，挡住的请求留在 avail 里，guest 能看到未被消费、背压自然传导，refill 后原地续跑。取走与确认处理之间必须有原子性，这是丢请求的常见根源。"
+        },
+        {
+          "q": "四条契约分别防什么故障？各用一句话说清。",
+          "a": "未激活不处理防装配顺序错时请求进没就绪的队列，错要早失败。kick 只计数防 vCPU 线程被设备处理拖住、也防合并 kick 饿死请求。限速留队防请求悬空丢失并传导背压。先回填 used 再 raise 防 guest 醒来发现无新完成、回去睡死丢唤醒。"
+        },
+        {
+          "q": "联调时 used 环在动但 guest 不醒，按什么顺序排查？",
+          "a": "先查顺序：raise 是否在 used 回填之后。再查中断线状态：pending 是否被未 ack 卡住、向量是否 mask、no_interrupt 是否置位未清。最后对计数：used_idx 推进了多少、中断投递了几次、pending 当前是什么状态——中断次数本就不等于完成次数，要看状态对不对得上，而不是次数。"
+        },
+        {
+          "q": "今天这台最小 VMM 和真实 Firecracker/Cloud Hypervisor 的数据面差在哪？哪些是刻意省略的？",
+          "a": "省略了共享内存里的真实描述符链解析（示例用 VecDeque 代替 guest 内存）、多队列与多线程（真实设备状态常 Arc<Mutex> 共享、每队列一个事件源）、真实 fd 与 KVM 绑定（eventfd/irqfd 用计数模拟）、错误完成与设备重置路径。没省略的是契约本身：激活门、kick 合并、限速留队、先回填后中断——这些在真源码里逐条成立，读源码时按契约找落点即可。"
+        }
+      ],
+      "checklist": [
+        "能画出一条请求的六步生命周期，并指出每步对应前面哪一天的结论",
+        "能说清四条契约各自防什么故障，并在示例代码里指出每条的落点",
+        "能解释 kick 合并语义为什么要求处理循环排空 avail",
+        "能按症状表排查：used 不动、guest 不醒、丢请求、吞吐或 CPU 异常",
+        "示例 cargo run 通过且输出与预期一致，跟练至少完成第 1 项，clippy 零警告"
+      ]
     }
   ]
 }
